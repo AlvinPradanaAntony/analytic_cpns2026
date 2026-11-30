@@ -1,7 +1,7 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.34.0
 httpx[http2,brotli]>=0.28.0
-scrapling>=0.4.15
+scrapling[fetchers]>=0.4.15
 pymupdf>=1.25.0
 rapidocr>=3.0.0
 onnxruntime>=1.18.0
