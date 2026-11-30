@@ -1,0 +1,32 @@
+name: Refresh CPNS 2026 Catalog (5 Hours)
+
+on:
+  schedule:
+    - cron: "0 */5 * * *"
+  workflow_dispatch:
+
+jobs:
+  refresh-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger backend 5-hour refresh
+        env:
+          HF_API_URL: ${{ secrets.HF_API_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$HF_API_URL" ]; then
+            echo "HF_API_URL secret not configured; skipping remote refresh."
+            exit 0
+          fi
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET secret not configured."
+            exit 1
+          fi
+          TARGET_URL="${HF_API_URL%/}/api/cron/refresh"
+          STATUS=$(curl -sS -o /tmp/cron_response.json -w "%{http_code}" -X POST -H "Authorization: Bearer $CRON_SECRET" "$TARGET_URL")
+          cat /tmp/cron_response.json
+          echo ""
+          echo "HTTP status: $STATUS"
+          if [ "$STATUS" -ge 400 ]; then
+            exit 1
+          fi

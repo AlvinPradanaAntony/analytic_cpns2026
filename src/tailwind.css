@@ -1,0 +1,175 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: Inter;
+  src: url('/fonts/inter.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Bricolage Grotesque';
+  src: url('/fonts/bricolagegrotesque.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+}
+
+@theme {
+  --color-background: #f7f7ef;
+  --color-surface: #fffefb;
+  --color-ink: #252b20;
+  --color-muted: #595f51;
+  --color-primary: #263923;
+  --color-dark: #1d2d21;
+  --color-on-dark: #e3ebd8;
+  --color-lime: #d5ef9e;
+  --color-lime-hover: #e6f6c4;
+  --color-accent: #3e5b31;
+  --color-tint: #edf1e4;
+  --color-line: #e0e4d6;
+  --color-control-border: #858b7b;
+  --color-chip-border: #bcc8af;
+  --color-neutral: #ecefe7;
+  --color-on-neutral: #48563f;
+  --color-success: #e7efdb;
+  --color-on-success: #365126;
+  --color-success-border: #c5d3b9;
+  --color-warning: #f8edcf;
+  --color-on-warning: #684c19;
+  --color-warning-border: #ead69e;
+  --color-danger: #8c302c;
+  --color-danger-surface: #fff2ef;
+  --color-danger-border: #e5beba;
+  --color-nav-border: #384c37;
+  --color-nav-hover: #3e5139;
+  --color-hero-highlight: #344931;
+  --color-ticket: #eef1df;
+  --color-ticket-status: #dce8c2;
+  --color-on-ticket-status: #365124;
+  --color-ticket-muted: #4c5840;
+  --color-ticket-line: #bdc5a9;
+  --color-ticket-perforation: #899575;
+  --color-ticket-pattern-ink: #9fae812f;
+  --color-featured: #e8efdb;
+  --color-featured-border: #dce6cc;
+  --color-table-heading: #f2f4ec;
+  --color-row-hover: #f7f8f1;
+  --color-agency-hover: #f5f7ef;
+  --color-skeleton: #e7eadd;
+  --color-skeleton-highlight: #f2f4eb;
+  --color-archive-paper: #e8ecdc;
+  --color-archive-outline: #74815c;
+  --color-archive-line: #6b7955;
+  --color-archive-rule: #879275;
+  --color-archive-flap: #d6e5b1;
+  --color-archive-lens: #f7f8f0;
+  --color-archive-ink: #263721;
+
+  --font-sans: Inter, "Segoe UI", Arial, sans-serif;
+  --font-display: "Bricolage Grotesque", Inter, "Segoe UI", sans-serif;
+  --font-weight-label: 650;
+  --font-weight-emphasis: 750;
+  --tracking-display: -0.04em;
+  --tracking-heading: -0.033em;
+  --tracking-stat: -0.035em;
+  --tracking-overview: -0.02em;
+  --leading-heading: 1.07;
+  --leading-hero: 0.98;
+  --leading-ticket: 1.05;
+  --leading-control: 1.3;
+  --leading-data: 1.35;
+  --text-body: 15px;
+  --text-body--line-height: 1.5;
+  --text-caption: 0.79rem;
+  --text-label: 0.77rem;
+  --text-control: 0.85rem;
+  --text-note: 0.9rem;
+  --text-badge: 0.72rem;
+  --text-section: 1.8rem;
+  --text-overview: 1.24rem;
+  --text-panel-title: 1.38rem;
+  --text-hero: clamp(2.88rem, 4.65vw, 4.65rem);
+  --text-hero-stacked: clamp(2.92rem, 10.2vw, 4.6rem);
+  --text-hero-compact: clamp(2.6rem, 10.2vw, 3.25rem);
+  --text-hero-copy: 1.03rem;
+  --text-hero-copy-stacked: 0.93rem;
+  --text-ticket-badge: 0.67rem;
+  --text-ticket-badge-narrow: 0.62rem;
+  --text-page-title: clamp(2.35rem, 4vw, 3.8rem);
+  --text-stat: clamp(2.15rem, 3.15vw, 3.2rem);
+  --text-stat-narrow: 2rem;
+  --text-stat-total: 0.54em;
+
+  --radius-control: 11px;
+  --radius-panel: 18px;
+  --radius-heading: 24px;
+  --radius-hero: 26px;
+  --radius-hero-stacked: 20px;
+  --radius-ticket: 19px;
+  --radius-ticket-stacked: 15px;
+  --spacing: 4px;
+  --spacing-touch: 44px;
+  --container-content: 1328px;
+  --container-hero-copy: 40ch;
+  --container-empty-copy: 46ch;
+  --container-page-title: 33ch;
+  --container-page-copy: 65ch;
+  --container-nav: calc(100% - var(--spacing) * 6);
+  --spacing-desktop-rail: 80px;
+  --spacing-catalog-offset: calc(var(--spacing-desktop-rail) / 2);
+  --spacing-edge: clamp(24px, 4vw, 66px);
+  --spacing-edge-tablet: clamp(18px, 4vw, 43px);
+  --catalog-edge-compact: 13px;
+  --spacing-panel-inset: clamp(16px, 2.8vw, 26px);
+  --spacing-hero-inset: clamp(32px, 4.4vw, 68px);
+  --spacing-hero-gap: clamp(26px, 5vw, 80px);
+  --spacing-heading-inset: clamp(21px, 3.5vw, 42px);
+  --spacing-hero-height: 326px;
+  --spacing-hero-height-tablet: 294px;
+  --spacing-catalog-width: calc(100% - 2 * var(--spacing-edge) - var(--spacing-desktop-rail));
+  --spacing-catalog-width-tablet: calc(100% - 2 * var(--spacing-edge-tablet));
+  --spacing-catalog-width-compact: calc(100% - 2 * var(--catalog-edge-compact));
+  --spacing-ticket-tear: 70%;
+  --spacing-ticket-tear-stacked: 69%;
+  --spacing-tooltip-gap: calc(100% + var(--spacing) * 4);
+  --spacing-tooltip-tip: calc(100% - 1px);
+  --spacing-skeleton-gap: 8%;
+
+  --shadow-navigation: 0 8px 24px #1d2d2124;
+  --shadow-tooltip: 0 4px 12px #1d2d2124;
+  --shadow-dropdown: 0 12px 30px #26392325;
+  --shadow-kpi-notch: -1px -1px var(--color-line);
+  --shadow-kpi-corner: 4px 4px 0 3px var(--color-background);
+  --inset-shadow-option: 0 0 0 1px var(--color-control-border);
+
+  --background-image-hero-glow: radial-gradient(ellipse at 90% 15%, var(--color-hero-highlight) 0, transparent 57%);
+  --background-image-ticket-pattern: repeating-radial-gradient(circle, transparent 0 13px, var(--color-ticket-pattern-ink) 14px 15px);
+  --background-image-shimmer: linear-gradient(110deg, var(--color-skeleton) 26%, var(--color-skeleton-highlight) 40%, var(--color-skeleton) 55%);
+  --background-size-skeleton: 220% 100%;
+  --mask-image-ticket: radial-gradient(circle at left var(--spacing-ticket-tear), transparent 9px, #000 10px), radial-gradient(circle at right var(--spacing-ticket-tear), transparent 9px, #000 10px);
+  --mask-image-ticket-stacked: radial-gradient(circle at left var(--spacing-ticket-tear-stacked), transparent 9px, #000 10px), radial-gradient(circle at right var(--spacing-ticket-tear-stacked), transparent 9px, #000 10px);
+  --grid-template-columns-hero: minmax(0, 1fr) minmax(270px, .72fr);
+  --grid-template-columns-directory-controls: minmax(0, 1fr) minmax(160px, 260px);
+  --grid-template-columns-agency-row: 61px minmax(0, 1fr) 18px;
+  --grid-template-columns-sync: auto minmax(0, 1fr);
+  --grid-template-columns-skeleton: 2fr 1.5fr 1fr .4fr;
+
+  --duration-control: 160ms;
+  --animate-spinner: spin .72s linear infinite;
+  --animate-shimmer: shimmer 1.45s linear infinite;
+
+  @keyframes shimmer {
+    from { background-position: 130% 0; }
+    to { background-position: -110% 0; }
+  }
+}
+
+@custom-variant desktop (@media (width > 1080px));
+@custom-variant tablet (@media (width <= 1080px));
+@custom-variant filters-stacked (@media (width <= 850px));
+@custom-variant stacked (@media (width <= 710px));
+@custom-variant compact (@media (width <= 480px));
+@custom-variant narrow (@media (width <= 360px));
+@custom-variant descendant-focus (& :where(:focus-visible));

@@ -1,0 +1,943 @@
+from __future__ import annotations
+
+import logging
+import re
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pymupdf
+
+_OCR_LOCK = threading.Lock()
+_OCR_ENGINE: Any = None
+_OCR_INIT_FAILED = False
+
+WIB = timezone(timedelta(hours=7))
+
+DEGREE_PREFIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:S-?3|DOKTOR)\b\s*", re.I), "S-3"),
+    (re.compile(r"^(?:S-?2|MAGISTER|PASCA\s*SARJANA)\b\s*", re.I), "S-2"),
+    (re.compile(r"^(?:DOKTER\s+SUB\s*SPESIALIS|SUB\s*SPESIALIS)\b\s*", re.I), "Subspesialis"),
+    (re.compile(r"^(?:DOKTER\s+SPESIALIS|SPESIALIS)\b\s*", re.I), "Spesialis"),
+    (re.compile(r"^(?:PROFESI)\b\s*", re.I), "Profesi"),
+    (re.compile(r"^(?:D-?IV|DIV|DIPLOMA\s+IV|SARJANA\s+TERAPAN)\b\s*", re.I), "D-IV"),
+    (re.compile(r"^(?:S-?1|STRATA\s*1|SARJANA)\b\s*", re.I), "S-1"),
+    (re.compile(r"^(?:D-?III|DIII|DIPLOMA\s+III)\b\s*", re.I), "D-III"),
+    (re.compile(r"^(?:D-?II|DII|DIPLOMA\s+II)\b\s*", re.I), "D-II"),
+    (re.compile(r"^(?:D-?I|DI|DIPLOMA\s+I)\b\s*", re.I), "D-I"),
+    (re.compile(r"^(?:SLTA\s*/?\s*SEDERAJAT|SMA\s*/?\s*MA\s*/?\s*SMK\s*/?\s*SEDERAJAT|SMA|SMK|MA|SLTA|MADRASAH\s+ALIYAH)\b\s*", re.I), "SLTA sederajat"),
+)
+
+
+def now_wib_date() -> str:
+    return datetime.now(WIB).strftime("%Y-%m-%d")
+
+
+def now_wib_iso() -> str:
+    return datetime.now(WIB).isoformat(timespec="seconds")
+
+
+def clean_ws(text: str | None) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def parse_int_id(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = clean_ws(str(value))
+    if not text or text in {"-", "–", "—", "nihil"}:
+        return 0
+    digits = re.sub(r"[^\d]", "", text)
+    return int(digits) if digits else 0
+
+
+def slugify(value: str, max_len: int = 48) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return s[:max_len].strip("-") or "item"
+
+
+def make_allocations(
+    umum: int = 0,
+    cum_laude: int = 0,
+    disabilitas: int = 0,
+    papua: int = 0,
+    kalimantan: int = 0,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if umum > 0:
+        rows.append({"type": "Umum", "quota": umum})
+    if cum_laude > 0:
+        rows.append({"type": "Lulusan terbaik", "quota": cum_laude})
+    if disabilitas > 0:
+        rows.append({"type": "Penyandang disabilitas", "quota": disabilitas})
+    if papua > 0:
+        rows.append({"type": "Putra/Putri Papua", "quota": papua})
+    if kalimantan > 0:
+        rows.append({"type": "Putra/Putri Kalimantan", "quota": kalimantan})
+    return rows
+
+
+def smart_title_major(raw: str) -> str:
+    text = clean_ws(raw).rstrip("*,.;")
+    if not text:
+        return ""
+    if text.isupper():
+        words = text.split(" ")
+        keep_upper = {"IT", "TI", "SDM", "APBN", "PAUD", "BK", "IPA", "IPS", "TKJ", "RPL", "ICT", "K3"}
+        lower_join = {"dan", "atau", "di", "ke", "dari", "untuk", "serta", "pada"}
+        out = []
+        for idx, w in enumerate(words):
+            stripped = w.strip("()")
+            if stripped in keep_upper:
+                out.append(w)
+            elif idx > 0 and stripped.lower() in lower_join:
+                out.append(w.lower())
+            else:
+                out.append(w.capitalize())
+        return " ".join(out)
+    return text
+
+
+def split_education_tokens(raw: str) -> list[str]:
+    text = (raw or "").replace("\r", "\n")
+    text = re.sub(r"(?m)^\s*[-•]\s*", "", text)
+    text = re.sub(r"\s+[-•]\s+(?=(?:S-?\d|D-?(?:I|II|III|IV)|Profesi|SLTA|SMA|SMK|Dokter))", "\n", text, flags=re.I)
+    text = re.sub(
+        r"\s*(?:\||/|,)\s*(?=(?:S-?\d|D-?(?:I|II|III|IV)|Profesi|SLTA|SMA|SMK|Madrasah|Dokter|Spesialis|Sub\s*spesialis))",
+        "\n",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"(?<!^)(?<=\S)\s+(?=(?:S-?[123]|D-(?:IV|III|II|I)|Profesi|SLTA)\b)",
+        "\n",
+        text,
+    )
+    tokens: list[str] = []
+    for line in text.split("\n"):
+        cleaned = clean_ws(line)
+        if cleaned:
+            tokens.append(cleaned)
+    return tokens
+
+
+def parse_qualifications(raw: str) -> list[dict[str, Any]]:
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    for token in split_education_tokens(raw):
+        degree = ""
+        major = token
+        for pat, canonical in DEGREE_PREFIXES:
+            m = pat.match(token)
+            if m:
+                degree = canonical
+                if canonical == "SLTA sederajat":
+                    rest = token[m.end():].strip(" /-*")
+                    major = smart_title_major(token) if rest and "sederajat" not in token.lower() else ""
+                else:
+                    major = smart_title_major(token[m.end():])
+                break
+        if not degree:
+            if re.match(r"^Dokter\b", token, re.I):
+                degree = "Profesi"
+                major = smart_title_major(token)
+            else:
+                degree = "Lainnya"
+                major = smart_title_major(token)
+        if degree not in grouped:
+            grouped[degree] = []
+            order.append(degree)
+        if major and major not in grouped[degree]:
+            grouped[degree].append(major)
+    return [{"degree": deg, "majors": grouped[deg]} for deg in order]
+
+
+def _get_ocr_engine() -> Any:
+    """Return a lazily initialized RapidOCR singleton, or None if unavailable."""
+    global _OCR_ENGINE, _OCR_INIT_FAILED
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    if _OCR_INIT_FAILED:
+        return None
+    with _OCR_LOCK:
+        if _OCR_ENGINE is not None:
+            return _OCR_ENGINE
+        if _OCR_INIT_FAILED:
+            return None
+        try:
+            import os
+
+            # Suppress verbose RapidOCR download/model INFO chatter
+            logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+            from rapidocr import RapidOCR
+
+            _OCR_ENGINE = RapidOCR(params={"Global.log_level": "warning", "Global.use_cls": False})
+            return _OCR_ENGINE
+        except Exception:
+            try:
+                from rapidocr import RapidOCR
+
+                _OCR_ENGINE = RapidOCR()
+                return _OCR_ENGINE
+            except Exception:
+                _OCR_INIT_FAILED = True
+                return None
+
+
+def _ocr_page_text(page: pymupdf.Page, engine: Any, *, dpi: int = 100) -> str:
+    """Render a scanned PDF page to RGB pixels and extract text via RapidOCR."""
+    import numpy as np
+
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    with _OCR_LOCK:
+        result = engine(img)
+    txts = getattr(result, "txts", None)
+    if txts:
+        return "\n".join(str(t) for t in txts if t)
+    if isinstance(result, (list, tuple)) and result and isinstance(result[0], (list, tuple)):
+        return "\n".join(str(row[1]) for row in result[0] if len(row) > 1 and row[1])
+    return ""
+
+
+def _looks_like_formasi_table_page(low: str) -> bool:
+    """Detect appendix formation-table pages that do not describe selection rules."""
+    if not low:
+        return False
+    has_table_cols = "kualifikasi pendidikan" in low and (
+        "unit penempatan" in low or "nama jabatan" in low or "alokasi cpns" in low or "alokasi kebutuhan" in low
+    )
+    if not has_table_cols:
+        return False
+    has_rule_markers = any(
+        k in low
+        for k in (
+            "tahapan seleksi",
+            "sistem kelulusan",
+            "norma kelulusan",
+            "pembobotan",
+            "bobot penilaian",
+            "seleksi kompetensi bidang",
+            "seleksi kompetensi dasar",
+        )
+    )
+    return not has_rule_markers
+
+
+def extract_pdf_pages_text(
+    pdf_bytes: bytes,
+    *,
+    ocr_scanned: bool = True,
+    max_scan_pages: int = 22,
+    max_ocr_pages: int = 20,
+) -> list[str]:
+    """
+    Extract text from all PDF pages, automatically falling back to RapidOCR on
+    scanned/image-only announcement pages (up to max_scan_pages) so selection
+    stages and requirements remain readable even on scanned documents.
+    """
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        pages = [page.get_text("text") or "" for page in doc]
+        if not ocr_scanned or not pages:
+            return pages
+
+        scan_limit = min(len(pages), max_scan_pages)
+        needs_ocr = [
+            idx
+            for idx in range(scan_limit)
+            if len(clean_ws(pages[idx])) < 40 and doc[idx].get_images()
+        ]
+        if not needs_ocr:
+            return pages
+
+        engine = _get_ocr_engine()
+        if engine is None:
+            return pages
+
+        ocr_count = 0
+        consecutive_table_pages = 0
+        is_kepmenpan_decree = False
+        found_skb_rule = False
+
+        for idx in range(scan_limit):
+            low = clean_ws(pages[idx]).lower()
+            if idx in needs_ocr:
+                if ocr_count >= max_ocr_pages:
+                    break
+                try:
+                    ocr_txt = _ocr_page_text(doc[idx], engine)
+                except Exception:
+                    ocr_txt = ""
+                if ocr_txt:
+                    pages[idx] = ocr_txt
+                    low = clean_ws(ocr_txt).lower()
+                ocr_count += 1
+
+            if idx < 4 and "keputusan menteri pendayagunaan aparatur negara" in low and "tahapan seleksi" not in low:
+                is_kepmenpan_decree = True
+            if "pengumuman" in low and ("tahapan seleksi" in low or "seleksi kompetensi bidang" in low):
+                is_kepmenpan_decree = False
+
+            if "seleksi kompetensi bidang" in low or re.search(r"\bskb\b", low):
+                if any(k in low for k in ("cat", "bobot", "tahapan", "meliputi", "terdiri", "tambahan")):
+                    found_skb_rule = True
+
+            if _looks_like_formasi_table_page(low):
+                consecutive_table_pages += 1
+            else:
+                consecutive_table_pages = 0
+
+            # Stop early on pure KepmenpanRB attachment PDFs (e.g. 150-page formasi tables without announcement prose)
+            if is_kepmenpan_decree and consecutive_table_pages >= 4 and not found_skb_rule:
+                break
+            # Stop early once we already captured the SKB rules and reached closing sections
+            if found_skb_rule and idx >= 9 and any(k in low for k in ("masa sanggah", "lain-lain", "penutup", "dikeluarkan di")):
+                break
+
+        return pages
+
+
+def extract_pdf_tables(
+    pdf_bytes: bytes, start_page: int = 1, end_page: int | None = None
+) -> list[tuple[int, list[list[str | None]]]]:
+    results: list[tuple[int, list[list[str | None]]]] = []
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        limit = min(end_page or len(doc), len(doc))
+        for idx in range(max(0, start_page - 1), limit):
+            tabs = doc[idx].find_tables()
+            for tab in tabs.tables:
+                extracted = tab.extract()
+                if extracted:
+                    results.append((idx + 1, extracted))
+    return results
+
+
+def extract_pdf_tables_for_pages(
+    pdf_bytes: bytes, page_numbers: list[int]
+) -> list[tuple[int, list[list[str | None]]]]:
+    """Run PyMuPDF table detection only on selected 1-based page numbers."""
+    results: list[tuple[int, list[list[str | None]]]] = []
+    if not page_numbers:
+        return results
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        total_pages = len(doc)
+        for pno in page_numbers:
+            if 1 <= pno <= total_pages:
+                tabs = doc[pno - 1].find_tables()
+                for tab in tabs.tables:
+                    extracted = tab.extract()
+                    if extracted:
+                        results.append((pno, extracted))
+    return results
+
+
+_HEADER_SKIP_MARKERS = (
+    "kualifikasi pendidikan",
+    "nama pendidikan",
+    "jenis kebutuhan",
+    "alokasi kebutuhan",
+    "penetapan kebutuhan",
+    "nama jabatan",
+    "jabatan",
+    "unit penempatan",
+    "penempatan",
+    "lokasi",
+    "jumlah formasi",
+    "jumlah kebutuhan",
+    "alokasi",
+    "putra/putri",
+    "lulusan terbaik",
+    "penyandang disabilitas",
+)
+
+
+def _is_dynamic_header_row(cells: list[str]) -> bool:
+    joined = " ".join(cells).lower()
+    if not joined:
+        return True
+    if all(re.match(r"^\(\d+\)$", c) for c in cells):
+        return True
+    if cells[0].lower() in {"no", "no."}:
+        return True
+    return sum(1 for m in _HEADER_SKIP_MARKERS if m in joined) >= 2
+
+
+def _infer_leaf_columns(header_rows: list[list[str | None]]) -> list[str]:
+    """
+    Infer ordered logical column roles from multi-row PDF table headers.
+    Handles PyMuPDF merged-cell spacer columns by aligning header tokens left-to-right.
+    """
+    if not header_rows:
+        return []
+    width = max(len(r) for r in header_rows)
+    # Collect leaf tokens from bottom-most meaningful header text per column
+    col_texts: list[str] = []
+    for col in range(width):
+        parts: list[str] = []
+        for row in header_rows:
+            val = clean_ws(row[col]) if col < len(row) and row[col] is not None else ""
+            if val and not re.match(r"^\(\d+\)$", val):
+                parts.append(val)
+        col_texts.append(" ".join(parts))
+
+    roles: list[str] = []
+    idx = 0
+    while idx < len(col_texts):
+        txt = col_texts[idx].strip()
+        if not txt:
+            idx += 1
+            continue
+        low = txt.lower()
+        # Handle split two-column header like "Putra/Putri" + "Papua"
+        if low == "putra/putri" and idx + 1 < len(col_texts):
+            nxt = col_texts[idx + 1].strip().lower()
+            if "papua" in nxt or "kalimantan" in nxt:
+                low = f"{low} {nxt}"
+                idx += 1
+        # Ignore spanning group headers when followed by sub-columns in row 1+
+        if low in {"jenis kebutuhan", "kebutuhan khusus", "khusus", "alokasi kebutuhan"}:
+            idx += 1
+            continue
+
+        if low in {"no", "no."}:
+            roles.append("no")
+        elif "nama jabatan" in low or low == "jabatan" or "formasi jabatan" in low:
+            roles.append("title")
+        elif "kualifikasi" in low or "pendidikan" in low or "program studi" in low:
+            roles.append("edu")
+        elif any(k in low for k in ("penempatan", "lokasi", "unit kerja", "satuan kerja")):
+            roles.append("location")
+        elif "umum" in low:
+            roles.append("umum")
+        elif "cum" in low or "terbaik" in low:
+            roles.append("cum")
+        elif "disabilitas" in low:
+            roles.append("dis")
+        elif "papua" in low:
+            roles.append("papua")
+        elif "kalimantan" in low:
+            roles.append("kalimantan")
+        elif any(k in low for k in ("jumlah", "total", "alokasi", "formasi")):
+            roles.append("total")
+        else:
+            roles.append("other")
+        idx += 1
+    return roles
+
+
+def _section_alloc_from_text(text: str, current: str = "umum") -> str:
+    low = clean_ws(text).lower()
+    # Explicit section headers take precedence
+    if re.search(r"kebutuhan\s+(?:khusus\s+)?putra/putri\s+papua|formasi\s+putra/putri\s+papua", low):
+        return "papua"
+    if re.search(r"kebutuhan\s+(?:khusus\s+)?(?:penyandang\s+)?disabilitas|formasi\s+disabilitas", low):
+        return "dis"
+    if re.search(r"kebutuhan\s+(?:khusus\s+)?(?:putra/putri\s+)?(?:lulusan\s+terbaik|cum\s*laude)", low):
+        return "cum"
+    if re.search(r"kebutuhan\s+(?:khusus\s+)?putra/putri\s+kalimantan", low):
+        return "kalimantan"
+    if re.search(r"kebutuhan\s+umum\b|formasi\s+umum\b", low):
+        return "umum"
+    return current
+
+
+def select_formation_table_pages(pages_text: list[str], *, max_pages: int = 28) -> tuple[list[int], list[int]]:
+    """
+    Choose the best 1-based page numbers for PyMuPDF table extraction.
+    Returns (summary_pages, detail_pages) so callers can prefer compact summary
+    tables and fall back to detailed appendix pages if summary parsing yields no rows.
+    """
+    summary_pages: list[int] = []
+    detail_pages: list[int] = []
+    for idx, raw in enumerate(pages_text, start=1):
+        low = clean_ws(raw).lower()
+        has_job = (
+            "nama jabatan" in low
+            or ("jabatan" in low and ("no" in low or "alokasi" in low or "formasi" in low))
+            or ("alokasi kebutuhan" in low and "umum" in low and "disabilitas" in low)
+        )
+        if not has_job:
+            continue
+        if "deskripsi umum pekerjaan" in low and "kualifikasi pendidikan" not in low:
+            continue
+        has_edu = "kualifikasi pendidikan" in low or "nama pendidikan" in low
+        has_special_alloc = any(k in low for k in ("disabilitas", "putra/putri", "cum laude", "cumlaude", "lulusan terbaik"))
+        has_breakdown = ("jenis kebutuhan" in low or "umum" in low) and has_special_alloc and (
+            "jumlah" in low or "alokasi" in low or "formasi" in low
+        )
+        has_unit_col = "unit penempatan" in low or "penempatan" in low or "lokasi" in low
+        if idx <= 25 and has_breakdown and (has_edu or not has_unit_col):
+            summary_pages.append(idx)
+        elif has_edu or has_breakdown or ("formasi" in low and has_unit_col):
+            detail_pages.append(idx)
+
+    return summary_pages[:max_pages], detail_pages[:max_pages]
+
+
+def parse_summary_pages_text_fallback(
+    pages_text: list[str],
+    missing_pages: list[int],
+    roles: list[str],
+) -> list[dict[str, Any]]:
+    """
+    Fallback parser for summary table pages whose outer borders are split across PDF page breaks
+    so PyMuPDF find_tables() returns 0 tables (e.g. page 1 or last page of summary table).
+    """
+    if not missing_pages or "title" not in roles:
+        return []
+    alloc_roles = [r for r in roles if r in {"umum", "dis", "papua", "cum", "kalimantan", "total"}]
+    if len(alloc_roles) < 2:
+        return []
+
+    entries: list[dict[str, Any]] = []
+    num_tokens = r"(?:\d[\d.]*|-|–)"
+    tail_pattern = r"\s+".join(f"({num_tokens})" for _ in alloc_roles)
+    row_re = re.compile(
+        rf"(?m)^(\d{{1,3}})\s*\n?\s*([A-Z][^\n]+?)\n(.*?)\n{tail_pattern}\s*$",
+        re.S,
+    )
+    for pno in missing_pages:
+        if not (1 <= pno <= len(pages_text)):
+            continue
+        raw = pages_text[pno - 1]
+        # Only parse segments after the table header if present
+        m_hdr = re.search(r"(?:cum\s*laude|jumlah\s+formasi|jumlah\s+kebutuhan)\s*\n", raw, re.I)
+        segment = raw[m_hdr.end():] if m_hdr else raw
+        segment = re.split(r"(?m)^(?:Jumlah|Total|Dokumen ini)\b", segment)[0]
+        for m in row_re.finditer(segment):
+            title = clean_ws(m.group(2))
+            edu = clean_ws(m.group(3).replace("\n", " "))
+            vals = [parse_int_id(m.group(4 + i)) for i in range(len(alloc_roles))]
+            counts = dict(zip(alloc_roles, vals))
+            total = counts.get("total") or sum(v for k, v in counts.items() if k != "total")
+            if total <= 0:
+                continue
+            entries.append({
+                "title": title,
+                "location": None,
+                "edu": edu,
+                "umum": counts.get("umum", 0),
+                "cum": counts.get("cum", 0),
+                "dis": counts.get("dis", 0),
+                "papua": counts.get("papua", 0),
+                "kalimantan": counts.get("kalimantan", 0),
+                "total": total,
+                "page": pno,
+            })
+    return entries
+
+
+def parse_dynamic_formation_tables(
+    tables: list[tuple[int, list[list[str | None]]]],
+    pages_text: list[str],
+) -> list[dict[str, Any]]:
+    """
+    Dynamically extract formation rows from PyMuPDF tables using keyword-mapped headers.
+    Supports both multi-allocation summary tables and single-total sectional tables.
+    """
+    raw_entries: list[dict[str, Any]] = []
+    current_roles: list[str] = []
+    current_section_alloc = "umum"
+    last_page_checked = 0
+
+    for page_no, table in tables:
+        if page_no != last_page_checked and 1 <= page_no <= len(pages_text):
+            current_section_alloc = _section_alloc_from_text(pages_text[page_no - 1], current_section_alloc)
+            last_page_checked = page_no
+
+        if not table:
+            continue
+
+        header_rows: list[list[str | None]] = []
+        data_start = 0
+        for idx, row in enumerate(table[:5]):
+            cells = [clean_ws(c) for c in row if c is not None and clean_ws(c) != ""]
+            if not cells:
+                data_start = idx + 1
+                continue
+            if re.match(r"^\d{1,4}\.?$", cells[0]):
+                break
+            if _is_dynamic_header_row(cells) or header_rows:
+                header_rows.append(row)
+                data_start = idx + 1
+            else:
+                break
+
+        inferred = _infer_leaf_columns(header_rows)
+        if "title" in inferred and any(r in inferred for r in ("total", "umum", "edu")):
+            current_roles = inferred
+        elif not current_roles:
+            continue
+
+        roles = current_roles
+        has_explicit_alloc_cols = any(r in roles for r in ("umum", "cum", "dis", "papua", "kalimantan"))
+
+        for row in table[data_start:]:
+            cells = [clean_ws(c) for c in row if c is not None and clean_ws(c) != ""]
+            if not cells:
+                continue
+            joined_low = " ".join(cells).lower()
+            if re.match(r"^(?:jumlah|total)\b", joined_low):
+                continue
+            if _is_dynamic_header_row(cells):
+                continue
+
+            # Detect section subheadings embedded as single-cell rows
+            if len(cells) == 1:
+                new_sec = _section_alloc_from_text(cells[0], "")
+                if new_sec:
+                    current_section_alloc = new_sec
+                    continue
+
+            # Align compacted cells with logical roles
+            mapped: dict[str, str] = {}
+            if len(cells) == len(roles):
+                mapped = {role: val for role, val in zip(roles, cells)}
+            elif len(cells) == len(roles) - 1 and roles[0] == "no" and not re.match(r"^\d{1,4}\.?$", cells[0]):
+                # Continuation row missing row number
+                if raw_entries and "edu" in roles and len(cells) <= 2:
+                    raw_entries[-1]["edu"] = (raw_entries[-1]["edu"] + "\n" + " ".join(cells)).strip()
+                continue
+            elif raw_entries and len(cells) <= 2 and not re.match(r"^\d{1,4}\.?$", cells[0]):
+                extra = " ".join(cells)
+                if not re.match(r"^(?:a\.n\.|jakarta|mengetahui|ketua|sekretaris|nip\.|\d+$)", extra, re.I):
+                    raw_entries[-1]["edu"] = (raw_entries[-1]["edu"] + "\n" + extra).strip()
+                continue
+            else:
+                continue
+
+            no_val = mapped.get("no", "")
+            if "no" in mapped and not re.match(r"^\d{1,4}\.?$", no_val):
+                continue
+
+            title = clean_ws(mapped.get("title", ""))
+            if not title or len(title) < 3:
+                continue
+
+            edu = mapped.get("edu", "")
+            loc = clean_ws(mapped.get("location", "")) or None
+            umum = parse_int_id(mapped.get("umum"))
+            cum = parse_int_id(mapped.get("cum"))
+            dis = parse_int_id(mapped.get("dis"))
+            papua = parse_int_id(mapped.get("papua"))
+            kalimantan = parse_int_id(mapped.get("kalimantan"))
+            total = parse_int_id(mapped.get("total"))
+
+            if not has_explicit_alloc_cols and total > 0:
+                if current_section_alloc == "cum":
+                    cum = total
+                elif current_section_alloc == "dis":
+                    dis = total
+                elif current_section_alloc == "papua":
+                    papua = total
+                elif current_section_alloc == "kalimantan":
+                    kalimantan = total
+                else:
+                    umum = total
+            elif total == 0:
+                total = umum + cum + dis + papua + kalimantan
+
+            if total <= 0 and not edu:
+                continue
+
+            raw_entries.append({
+                "title": title,
+                "location": loc,
+                "edu": edu,
+                "umum": umum,
+                "cum": cum,
+                "dis": dis,
+                "papua": papua,
+                "kalimantan": kalimantan,
+                "total": total or None,
+                "page": page_no,
+            })
+
+    return raw_entries
+
+
+_NON_CAT_KEYWORDS = (
+    (r"(?:tes|ujian|seleksi|aspek)\s+psikologi(?:\s+lanjutan)?|\bpsikotes\b|(?:,\s*|\bdan\s+|\d+[.)]\s*|[a-z][.)]\s*)psikologi\b", "psikologi/psikotes"),
+    (r"(?:tes|ujian|pemeriksaan)\s+psikiatri|\bpsikiatri\b", "psikiatri"),
+    (r"(?:tes|ujian|seleksi)?\s*wawancara(?:\s+(?:pengguna|substansi|kompetensi|user|panel|mendalam))?", "wawancara"),
+    (r"praktik\s+(?:kerja|mengajar|micro\s*teaching)|micro\s*teaching|\bsimulasi(?:\s+(?:mengajar|kerja))?\b", "praktik kerja"),
+    (r"\brikkes\b|(?:pemeriksaan|tes|ujian|seleksi)\s+kesehatan(?:\s+(?:fisik|jiwa|jasmani|rohani|dan\s+psikis))?|\btkk\b|kriteria\s+kesehatan", "tes kesehatan"),
+    (r"kesamaptaan(?:\s+jasmani)?|tes\s+kebugaran", "kesamaptaan"),
+    (r"\blitpers\b|penelitian\s+personel", "litpers"),
+    (r"penelusuran\s+mental\s+kepribadian|\bpmk\b", "PMK (Penelusuran Mental Kepribadian)"),
+    (r"(?:tes|ujian|seleksi)\s+potensi(?:\s+(?:akademik|kognitif|kerja|kepemimpinan))?|potensi\s+akademik", "tes potensi"),
+    (r"(?:tes|ujian)\s+(?:kemampuan\s+)?bahasa\s+(?:asing|inggris)", "tes bahasa asing"),
+    (r"(?:tes|ujian|penulisan)\s+esai\b", "tes esai"),
+    (r"\bsjt\b|situational\s+judgement", "SJT"),
+)
+
+_MONTH_NAMES_RE = r"(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember)"
+_SCHEDULE_SKB_ROW_RE = re.compile(
+    rf"(?:pemetaan\s+(?:titik\s+)?lokasi|pemilihan\s+(?:titik\s+)?lokasi|penjadwalan|"
+    rf"pengumuman\s+(?:daftar\s+peserta[^.\n]{{0,45}}|jadwal|hasil)|pelaksanaan|integrasi\s+nilai[^.\n]{{0,25}})\s+"
+    rf"(?:seleksi\s+kompetensi\s+bidang\s*(?:\(skb\)\s*)?|skb\b)(?:[^.\n]{{0,65}}?)"
+    rf"\d{{1,2}}(?:\s+(?:s\.?d\.?|{_MONTH_NAMES_RE}))",
+    re.I,
+)
+_SKB_SECTION_STOP_RE = re.compile(
+    r"\b(?:ketentuan\s+kelulusan|norma\s+kelulusan|penetapan\s+kelulusan|jadwal\s+(?:pelaksanaan|seleksi)|"
+    r"masa\s+sanggah|lain-lain|penutup|lampiran\s+[a-z0-9])\b",
+    re.I,
+)
+_SKB_NON_CAT_RE = re.compile(r"\bnon[- ]cat\b")
+_SKB_ADDITIONAL = r"\b(?:skb|seleksi kompetensi bidang(?: \(skb\))?) tambahan\b"
+_NO_SKB_ADDITIONAL_RE = re.compile(
+    rf"(?:\b(?:tanpa|tidak (?:ada|terdapat|menyelenggarakan|mengadakan|dilaksanakan|dilakukan)) {_SKB_ADDITIONAL}"
+    rf"|{_SKB_ADDITIONAL} (?:tidak (?:ada|dilaksanakan|dilakukan|diselenggarakan)|ditiadakan))"
+)
+
+
+def _clean_selection_page_text(raw: str) -> str:
+    """Normalize announcement page text and strip national BKN schedule rows and non-SKB health/bonus clauses."""
+    low = clean_ws(raw).lower()
+    low = _SCHEDULE_SKB_ROW_RE.sub(" ", low)
+    low = re.sub(
+        r"dalam\s+hal\s+pelamar[^.;]{0,450}?penambahan\s+nilai[^.;]{0,160}?skb[^.;]*",
+        " ",
+        low,
+    )
+    low = re.sub(
+        r"surat\s+keterangan\s+(?:sehat|kesehatan)[^.;\n]{0,80}",
+        " ",
+        low,
+    )
+    return clean_ws(low)
+
+
+def _extract_skb_windows(cleaned_pages: list[tuple[int, str]]) -> tuple[list[tuple[int, str]], list[str]]:
+    """
+    Extract SKB-specific text windows (with short spill into the next non-table page)
+    so non-CAT components are only detected within SKB rules, not requirements or job names.
+    """
+    windows: list[tuple[int, str]] = []
+    snippets: list[str] = []
+    for pos, (page_idx, text) in enumerate(cleaned_pages):
+        for m in re.finditer(r"seleksi\s+kompetensi\s+bidang|\bskb\b", text):
+            start = max(0, m.start() - 80)
+            tail = text[m.end():m.end() + 1400]
+            stop_m = _SKB_SECTION_STOP_RE.search(tail)
+            if stop_m and stop_m.start() > 40:
+                tail = tail[:stop_m.start()]
+            window = text[start:m.end()] + tail
+            if m.end() + 1400 > len(text) and not stop_m and pos + 1 < len(cleaned_pages):
+                next_text = cleaned_pages[pos + 1][1][:1400]
+                next_stop = _SKB_SECTION_STOP_RE.search(next_text)
+                if next_stop and next_stop.start() > 40:
+                    next_text = next_text[:next_stop.start()]
+                window = f"{window} {next_text}".strip()
+            if any(
+                k in window
+                for k in (
+                    "cat",
+                    "computer assisted test",
+                    "non-cat",
+                    "non cat",
+                    "skb tambahan",
+                    "seleksi kompetensi bidang tambahan",
+                    "bobot",
+                    "terdiri",
+                    "meliputi",
+                    "menggunakan",
+                    "dilaksanakan",
+                    "selain cat",
+                    "selain dengan cat",
+                )
+            ):
+                windows.append((page_idx, window))
+                snippets.append(window)
+    return windows, snippets
+
+
+def detect_selection_from_pages(pages_text: list[str]) -> dict[str, Any]:
+    skd: str | None = None
+    has_skb_cat = False
+    has_skb_non_cat = False
+    has_additional = False
+    explicit_no_additional = False
+    note_parts: list[str] = []
+    page_num: int | None = None
+
+    cleaned_pages: list[tuple[int, str]] = []
+    for idx, raw in enumerate(pages_text, start=1):
+        cleaned = _clean_selection_page_text(raw)
+        if not cleaned or _looks_like_formasi_table_page(cleaned):
+            continue
+        cleaned_pages.append((idx, cleaned))
+        if "seleksi kompetensi dasar" in cleaned or re.search(r"\bskd\b", cleaned):
+            if "computer assisted test" in cleaned or re.search(r"\bcat\b", cleaned):
+                skd = "CAT BKN"
+
+    skb_windows, skb_snippets = _extract_skb_windows(cleaned_pages)
+    for idx, window in skb_windows:
+        stages, negative_mentions = _NO_SKB_ADDITIONAL_RE.subn(" ", window)
+        explicit_no_additional |= bool(negative_mentions)
+        has_cat = bool(re.search(r"\bcat\b|computer assisted test", _SKB_NON_CAT_RE.sub(" ", stages)))
+        has_non_cat = bool(
+            _SKB_NON_CAT_RE.search(stages)
+            or re.search(r"\bselain (?:dengan )?cat\b", stages)
+            or any(re.search(kw, stages, re.I) for kw, _ in _NON_CAT_KEYWORDS)
+        )
+        mentions_additional = bool(re.search(_SKB_ADDITIONAL, stages))
+        has_skb_cat |= has_cat
+        has_skb_non_cat |= has_non_cat
+        has_additional |= mentions_additional
+        if page_num is None and (has_cat or has_non_cat or mentions_additional or negative_mentions):
+            page_num = idx
+
+    joined = clean_ws(" ".join(skb_snippets))
+    if has_skb_non_cat:
+        for kw, label in _NON_CAT_KEYWORDS:
+            if re.search(kw, joined, re.I) and label not in note_parts:
+                note_parts.append(label)
+
+    additional = None
+    if has_additional or has_skb_cat or has_skb_non_cat or explicit_no_additional:
+        additional = has_additional
+    skb = None
+    if has_skb_non_cat:
+        skb = "CAT dan non-CAT" if has_skb_cat else "Non-CAT"
+        mode = "cat_non_cat"
+    elif has_skb_cat:
+        skb = "CAT BKN"
+        mode = "full_cat"
+    else:
+        mode = "pending"
+
+    result: dict[str, Any] = {"skd": skd, "skb": skb, "additional": additional, "mode": mode}
+    if note_parts:
+        result["note"] = "Meliputi " + ", ".join(note_parts) + "."
+    elif mode == "full_cat" and additional is False and explicit_no_additional:
+        result["note"] = "Pengumuman resmi menyatakan SKD dan SKB hanya menggunakan CAT BKN (tanpa SKB tambahan)."
+    elif mode == "full_cat" and additional is False:
+        result["note"] = "Pengumuman resmi mencantumkan SKD dan SKB berbasis CAT BKN tanpa ketentuan SKB non-CAT."
+    if page_num is not None:
+        result["page"] = page_num
+    return result
+
+
+def detect_pdf_doc_sections(pages_text: list[str], pdf_url: str) -> list[dict[str, Any]]:
+    """Scan PDF pages for key sections (formasi & format surat lamaran/pernyataan) as document references."""
+    extra: list[dict[str, Any]] = []
+    formasi_page: int | None = None
+    surat_page: int | None = None
+    for idx, raw in enumerate(pages_text, start=1):
+        low = clean_ws(raw).lower()
+        if formasi_page is None and (
+            ("kualifikasi pendidikan" in low and ("nama jabatan" in low or "jabatan" in low))
+            or "rincian formasi" in low
+            or "rincian kebutuhan" in low
+        ):
+            formasi_page = idx
+        if surat_page is None and ("surat lamaran" in low or "surat pernyataan" in low) and (
+            "format" in low or "contoh" in low or "ketentuan" in low or "diunggah" in low or "wajib" in low
+        ):
+            surat_page = idx
+        if formasi_page is not None and surat_page is not None:
+            break
+    if formasi_page is not None:
+        extra.append(
+            {
+                "label": "Rincian formasi dan kualifikasi pendidikan",
+                "url": pdf_url,
+                "format": "PDF",
+                "page": formasi_page,
+                "category": "formasi",
+            }
+        )
+    if surat_page is not None:
+        extra.append(
+            {
+                "label": "Ketentuan surat lamaran dan pernyataan",
+                "url": pdf_url,
+                "format": "PDF",
+                "page": surat_page,
+                "category": "format_surat",
+            }
+        )
+    return extra
+
+
+def extract_ipk_note(pages_text: list[str]) -> str | None:
+    joined = clean_ws(" ".join(pages_text))
+    m = re.search(r"(?:ipk|indeks prestasi kumulatif)[^.]{0,80}?(\d[,.]\d{2})", joined, re.I)
+    if m:
+        return f"IPK minimal {m.group(1).replace('.', ',')} sesuai ketentuan akreditasi pada pengumuman."
+    return None
+
+
+def extract_requirements_summary(pages_text: list[str], html_text: str = "") -> str | None:
+    """
+    Dynamically extract concise candidate requirements (IPK, accreditation, age limits,
+    education levels, and placement commitment) from announcement PDF pages and HTML text.
+    """
+    corpus_parts = [clean_ws(p) for p in pages_text[:30] if clean_ws(p)]
+    if html_text:
+        corpus_parts.append(clean_ws(html_text))
+    joined = " ".join(corpus_parts)
+    if not joined:
+        return None
+
+    notes: list[str] = []
+
+    # 1. IPK requirement
+    ipk_match = re.search(
+        r"(?:ipk|indeks prestasi kumulatif)[^.\n]{0,80}?(?:minimal|paling rendah|sekurang-kurangnya)?[^.\d\n]{0,20}(\d[,.]\d{2})",
+        joined,
+        re.I,
+    )
+    if ipk_match:
+        ipk_val = ipk_match.group(1).replace(".", ",")
+        notes.append(f"IPK minimal {ipk_val}")
+
+    # 2. Accreditation requirement
+    akred_match = re.search(
+        r"terakreditasi\s+(?:paling rendah|minimal)?\s*(unggul|baik sekali|baik|a\b|b\b|[ab]\s*/\s*(?:unggul|baik sekali))",
+        joined,
+        re.I,
+    )
+    if akred_match:
+        notes.append(f"akreditasi minimal {akred_match.group(1).strip()}")
+    elif re.search(r"terakreditasi\s+(?:dalam\s+)?(?:ban-pt|lam|pddikti)", joined, re.I):
+        notes.append("perguruan tinggi/prodi terakreditasi BAN-PT/LAM")
+
+    # 3. Age requirement
+    age_match = re.search(
+        r"(?:usia|berusia)\s*(?:paling rendah|minimal)?\s*(\d{2})\s*(?:\([^)]+\))?\s*(?:tahun\s*)?(?:dan\s*(?:paling tinggi|maksimal)|s\.?d\.?|[–-])\s*(\d{2})\s*(?:\([^)]+\))?\s*tahun",
+        joined,
+        re.I,
+    )
+    if age_match:
+        notes.append(f"usia {age_match.group(1)}–{age_match.group(2)} tahun")
+
+    # 4. Education levels mentioned
+    degree_checks = (
+        ("S-1", r"\bS-?1\b|\bStrata\s*1\b"),
+        ("D-IV", r"\bD-?IV\b|\bDiploma\s+IV\b|\bSarjana\s+Terapan\b"),
+        ("D-III", r"\bD-?III\b|\bDiploma\s+III\b"),
+        ("S-2", r"\bS-?2\b|\bMagister\b"),
+        ("SLTA/SMK", r"\bSLTA\b|\bSMA/MA/SMK\b|\bSMK\b"),
+    )
+    found_degrees = [label for label, pat in degree_checks if re.search(pat, joined, re.I)]
+    if found_degrees:
+        notes.append("jenjang " + "/".join(found_degrees[:4]))
+
+    # 5. Placement / service commitment
+    bond_match = re.search(
+        r"tidak\s+(?:mengajukan\s+)?pindah[^.\n]{0,60}?(?:paling singkat|minimal|sekurang-kurangnya)\s*(\d+)\s*(?:\([^)]+\))?\s*tahun",
+        joined,
+        re.I,
+    )
+    if bond_match:
+        notes.append(f"tidak pindah minimal {bond_match.group(1)} tahun")
+
+    if not notes:
+        return None
+    summary = "; ".join(notes)
+    return summary[0].upper() + summary[1:] + " sesuai pengumuman resmi."
