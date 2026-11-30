@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .git/
+.github/
 .taste-skill/
 .docs/
 .pytest_cache/
@@ -9,10 +10,12 @@ __pycache__/
 scraper/.cache/
 src/
 tests/
+public/
 index.html
 package*.json
 tsconfig*.json
 vite.config.ts
 vercel.json
+*.md
 .env
 .env.*
