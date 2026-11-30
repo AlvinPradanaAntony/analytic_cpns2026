@@ -10,7 +10,15 @@ from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
-from scrapling.fetchers import AsyncFetcher, DynamicFetcher
+from scrapling.fetchers import AsyncFetcher
+
+try:
+    from scrapling.fetchers import DynamicFetcher
+except ImportError:  # scrapling >= 0.5 removed DynamicFetcher in favor of StealthyFetcher
+    try:
+        from scrapling.fetchers import StealthyFetcher as DynamicFetcher
+    except ImportError:
+        DynamicFetcher = None  # type: ignore[assignment]
 
 from .parsers import (
     clean_ws,
@@ -148,6 +156,8 @@ async def _fetch_binary_httpx(
 
 
 async def _fetch_browser(url: str, *, wait_ms: int = 2000):
+    if DynamicFetcher is None:
+        return await _fetch_http(url)
     try:
         resp = await DynamicFetcher.async_fetch(
             url,
