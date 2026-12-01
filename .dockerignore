@@ -16,6 +16,7 @@ package*.json
 tsconfig*.json
 vite.config.ts
 vercel.json
+render.yaml
 *.md
 .env
 .env.*

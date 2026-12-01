@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: cpns2026-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    buildFilter:
+      paths:
+        - scraper/**
+        - Dockerfile
+        - .dockerignore
+        - requirements.txt
+        - render.yaml
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: CRON_INTERVAL_HOURS
+        value: "5"
+      - key: CRON_SECRET
+        sync: false
