@@ -100,8 +100,24 @@ def smart_title_major(raw: str) -> str:
     return text
 
 
+_EDU_TOKEN_START_RE = re.compile(
+    r"^\s*(?:[-•]|(?:S-?\d|D-?(?:IV|III|II|I)\b|Profesi|SLTA|SMA|SMK|MA\b|Madrasah|Dokter|Spesialis|Sub\s*spesialis|Magister|Sarjana|Diploma|Pasca\s*sarjana)\b)",
+    re.I,
+)
+
+
 def split_education_tokens(raw: str) -> list[str]:
-    text = (raw or "").replace("\r", "\n")
+    raw_lines = [ln.strip() for ln in (raw or "").replace("\r", "\n").split("\n") if ln.strip()]
+    joined_lines: list[str] = []
+    for ln in raw_lines:
+        if joined_lines and (
+            joined_lines[-1] in {"-", "•"}
+            or (not _EDU_TOKEN_START_RE.match(ln) and not joined_lines[-1].endswith(("|", ";")))
+        ):
+            joined_lines[-1] = f"{joined_lines[-1]} {ln}".strip()
+        else:
+            joined_lines.append(ln)
+    text = "\n".join(joined_lines)
     text = re.sub(r"(?m)^\s*[-•]\s*", "", text)
     text = re.sub(r"\s+[-•]\s+(?=(?:S-?\d|D-?(?:I|II|III|IV)|Profesi|SLTA|SMA|SMK|Dokter))", "\n", text, flags=re.I)
     text = re.sub(
@@ -335,6 +351,7 @@ def extract_pdf_tables_for_pages(
 
 _HEADER_SKIP_MARKERS = (
     "kualifikasi pendidikan",
+    "kulifikasi pendidikan",
     "nama pendidikan",
     "jenis kebutuhan",
     "alokasi kebutuhan",
@@ -364,15 +381,14 @@ def _is_dynamic_header_row(cells: list[str]) -> bool:
     return sum(1 for m in _HEADER_SKIP_MARKERS if m in joined) >= 2
 
 
-def _infer_leaf_columns(header_rows: list[list[str | None]]) -> list[str]:
+def _infer_leaf_columns_with_indices(header_rows: list[list[str | None]]) -> tuple[list[str], list[int]]:
     """
-    Infer ordered logical column roles from multi-row PDF table headers.
-    Handles PyMuPDF merged-cell spacer columns by aligning header tokens left-to-right.
+    Infer ordered logical column roles and their corresponding source column indices
+    from multi-row PDF table headers. Handles PyMuPDF merged-cell spacer columns.
     """
     if not header_rows:
-        return []
+        return [], []
     width = max(len(r) for r in header_rows)
-    # Collect leaf tokens from bottom-most meaningful header text per column
     col_texts: list[str] = []
     for col in range(width):
         parts: list[str] = []
@@ -383,6 +399,7 @@ def _infer_leaf_columns(header_rows: list[list[str | None]]) -> list[str]:
         col_texts.append(" ".join(parts))
 
     roles: list[str] = []
+    col_indices: list[int] = []
     idx = 0
     while idx < len(col_texts):
         txt = col_texts[idx].strip()
@@ -401,11 +418,12 @@ def _infer_leaf_columns(header_rows: list[list[str | None]]) -> list[str]:
             idx += 1
             continue
 
+        col_indices.append(idx)
         if low in {"no", "no."}:
             roles.append("no")
         elif "nama jabatan" in low or low == "jabatan" or "formasi jabatan" in low:
             roles.append("title")
-        elif "kualifikasi" in low or "pendidikan" in low or "program studi" in low:
+        elif "kualifikasi" in low or "kulifikasi" in low or "pendidikan" in low or "program studi" in low:
             roles.append("edu")
         elif any(k in low for k in ("penempatan", "lokasi", "unit kerja", "satuan kerja")):
             roles.append("location")
@@ -424,6 +442,15 @@ def _infer_leaf_columns(header_rows: list[list[str | None]]) -> list[str]:
         else:
             roles.append("other")
         idx += 1
+    return roles, col_indices
+
+
+def _infer_leaf_columns(header_rows: list[list[str | None]]) -> list[str]:
+    """
+    Infer ordered logical column roles from multi-row PDF table headers.
+    Handles PyMuPDF merged-cell spacer columns by aligning header tokens left-to-right.
+    """
+    roles, _ = _infer_leaf_columns_with_indices(header_rows)
     return roles
 
 
@@ -539,6 +566,7 @@ def parse_dynamic_formation_tables(
     """
     raw_entries: list[dict[str, Any]] = []
     current_roles: list[str] = []
+    current_col_indices: list[int] = []
     current_section_alloc = "umum"
     last_page_checked = 0
 
@@ -565,13 +593,15 @@ def parse_dynamic_formation_tables(
             else:
                 break
 
-        inferred = _infer_leaf_columns(header_rows)
+        inferred, inferred_indices = _infer_leaf_columns_with_indices(header_rows)
         if "title" in inferred and any(r in inferred for r in ("total", "umum", "edu")):
             current_roles = inferred
+            current_col_indices = inferred_indices
         elif not current_roles:
             continue
 
         roles = current_roles
+        col_indices = current_col_indices
         has_explicit_alloc_cols = any(r in roles for r in ("umum", "cum", "dis", "papua", "kalimantan"))
 
         for row in table[data_start:]:
@@ -591,10 +621,24 @@ def parse_dynamic_formation_tables(
                     current_section_alloc = new_sec
                     continue
 
-            # Align compacted cells with logical roles
+            # Align cells with logical roles: prefer exact header column index mapping for sparse rows (empty cells)
             mapped: dict[str, str] = {}
             if len(cells) == len(roles):
                 mapped = {role: val for role, val in zip(roles, cells)}
+            elif col_indices and len(col_indices) == len(roles) and len(row) > max(col_indices):
+                indexed_mapped = {
+                    role: clean_ws(row[ci]) if row[ci] is not None else ""
+                    for role, ci in zip(roles, col_indices)
+                }
+                if "no" not in indexed_mapped or re.match(r"^\d{1,4}\.?$", indexed_mapped.get("no", "")):
+                    mapped = indexed_mapped
+                elif raw_entries and "edu" in roles and len(cells) <= 2:
+                    extra = " ".join(cells)
+                    if not re.match(r"^(?:a\.n\.|jakarta|mengetahui|ketua|sekretaris|nip\.|\d+$)", extra, re.I):
+                        raw_entries[-1]["edu"] = (raw_entries[-1]["edu"] + "\n" + extra).strip()
+                    continue
+                else:
+                    continue
             elif len(cells) == len(roles) - 1 and roles[0] == "no" and not re.match(r"^\d{1,4}\.?$", cells[0]):
                 # Continuation row missing row number
                 if raw_entries and "edu" in roles and len(cells) <= 2:
@@ -664,7 +708,7 @@ _NON_CAT_KEYWORDS = (
     (r"(?:tes|ujian|seleksi)?\s*wawancara(?:\s+(?:pengguna|substansi|kompetensi|user|panel|mendalam))?", "wawancara"),
     (r"praktik\s+(?:kerja|mengajar|micro\s*teaching)|micro\s*teaching|\bsimulasi(?:\s+(?:mengajar|kerja))?\b", "praktik kerja"),
     (r"\brikkes\b|(?:pemeriksaan|tes|ujian|seleksi)\s+kesehatan(?:\s+(?:fisik|jiwa|jasmani|rohani|dan\s+psikis))?|\btkk\b|kriteria\s+kesehatan", "tes kesehatan"),
-    (r"kesamaptaan(?:\s+jasmani)?|tes\s+kebugaran", "kesamaptaan"),
+    (r"kesamaptaan(?:\s+jasmani)?|tes\s+kebugaran|kesegaran\s+jasmani", "kesamaptaan"),
     (r"\blitpers\b|penelitian\s+personel", "litpers"),
     (r"penelusuran\s+mental\s+kepribadian|\bpmk\b", "PMK (Penelusuran Mental Kepribadian)"),
     (r"(?:tes|ujian|seleksi)\s+potensi(?:\s+(?:akademik|kognitif|kerja|kepemimpinan))?|potensi\s+akademik", "tes potensi"),
@@ -941,3 +985,223 @@ def extract_requirements_summary(pages_text: list[str], html_text: str = "") -> 
         return None
     summary = "; ".join(notes)
     return summary[0].upper() + summary[1:] + " sesuai pengumuman resmi."
+
+
+def _clean_bin_ocr_text(text: str) -> str:
+    """Normalize common OCR scan artifacts present in BIN TA 2026 appendix PDFs."""
+    cleaned = clean_ws(text)
+    if not cleaned:
+        return ""
+    replacements = (
+        (r"\bAS\s+I\s*STEN\b", "ASISTEN"),
+        (r"\bTE\s*RAMP\s*IL\b", "TERAMPIL"),
+        (r"\bPENG\s+OLAH\b", "PENGOLAH"),
+        (r"\bINTEL[I!l]J\s*EN\b", "INTELIJEN"),
+        (r"\blNTELIJEN\b", "INTELIJEN"),
+        (r"\bPERENCANMN\b", "PERENCANAAN"),
+        (r"\bPEMER[l!]NTAHAN\b", "PEMERINTAHAN"),
+        (r"\bADMIN[I!]STRAS[J!]\b", "ADMINISTRASI"),
+        (r"\bD-\s*111\b", "D-III"),
+        (r"\b(?:0|D)-\s*(?:IV|lV)\b", "D-IV"),
+        (r"\bS-\s*1\b", "S-1"),
+        (r"\bS-\s*2\b", "S-2"),
+        (r"\bLAKI-LAK[lI]\b", "LAKI-LAKI"),
+        (r"\bUT\s+AMA\b", "UTAMA"),
+    )
+    for pat, repl in replacements:
+        cleaned = re.sub(pat, repl, cleaned)
+    return clean_ws(cleaned)
+
+
+def parse_kemendikdasmen_pdf_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
+    """
+    Fast coordinate-based table parser for Kemendikdasmen Lampiran I (8-column table with
+    numbered headers (1)..(8) spanning up to 140+ pages). Extracts all rows in < 0.5s.
+    """
+    bounds = [64.5, 168.0, 321.5, 421.0, 470.0, 519.0, 568.5]
+
+    def _col_idx(x: float) -> int:
+        for i, b in enumerate(bounds):
+            if x < b:
+                return i
+        return 7
+
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for pno, page in enumerate(doc, start=1):
+            words = sorted(page.get_text("words"), key=lambda w: (round(w[1], 1), w[0]))
+            markers = [w for w in words if re.match(r"^\(\d\)$", w[4])]
+            if len(markers) < 6:
+                continue
+            hdr_y = max(w[3] for w in markers)
+            lines: list[list[Any]] = []
+            for w in words:
+                if w[1] <= hdr_y + 2 or w[1] > 565:
+                    continue
+                if not lines or abs(w[1] - lines[-1][0]) > 3.5:
+                    lines.append([w[1], [w]])
+                else:
+                    lines[-1][1].append(w)
+            for _, ws in lines:
+                cols: list[list[str]] = [[] for _ in range(8)]
+                for w in sorted(ws, key=lambda x: x[0]):
+                    cols[_col_idx(w[0])].append(w[4])
+                c0 = " ".join(cols[0]).strip()
+                if re.match(r"^\d{1,4}$", c0):
+                    if cur is not None:
+                        entries.append(cur)
+                    cur = {
+                        "title": clean_ws(" ".join(cols[1])),
+                        "edu": clean_ws(" ".join(cols[2])),
+                        "edu_note": clean_ws(" ".join(cols[3])),
+                        "dis": parse_int_id(" ".join(cols[4])),
+                        "umum": parse_int_id(" ".join(cols[5])),
+                        "total": parse_int_id(" ".join(cols[6])),
+                        "location": clean_ws(" ".join(cols[7])),
+                        "page": pno,
+                    }
+                elif cur is not None:
+                    if cols[1]:
+                        cur["title"] = clean_ws(cur["title"] + " " + " ".join(cols[1]))
+                    if cols[2]:
+                        cur["edu"] = clean_ws(cur["edu"] + " " + " ".join(cols[2]))
+                    if cols[3]:
+                        cur["edu_note"] = clean_ws(cur["edu_note"] + " " + " ".join(cols[3]))
+                    if cols[4] and not cur["dis"]:
+                        cur["dis"] = parse_int_id(" ".join(cols[4]))
+                    if cols[5] and not cur["umum"]:
+                        cur["umum"] = parse_int_id(" ".join(cols[5]))
+                    if cols[6] and not cur["total"]:
+                        cur["total"] = parse_int_id(" ".join(cols[6]))
+                    if cols[7]:
+                        cur["location"] = clean_ws(cur["location"] + " " + " ".join(cols[7]))
+        if cur is not None:
+            entries.append(cur)
+
+    cleaned: list[dict[str, Any]] = []
+    for item in entries:
+        total = item["total"] or (item["umum"] + item["dis"])
+        if not item["title"] or total <= 0:
+            continue
+        edu = item["edu"]
+        if not edu and item["edu_note"]:
+            edu = item["edu_note"]
+        elif not edu and "guru" in item["title"].lower():
+            edu = "S-1/D-IV (Sesuai Kepdirjen GTK No. 59 Tahun 2026)"
+        cleaned.append({
+            "title": item["title"],
+            "location": item["location"] or "Kementerian Pendidikan Dasar dan Menengah",
+            "edu": edu,
+            "umum": item["umum"],
+            "cum": 0,
+            "dis": item["dis"],
+            "papua": 0,
+            "kalimantan": 0,
+            "total": total,
+            "page": item["page"],
+        })
+    return cleaned
+
+
+def parse_bin_pdf_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
+    """
+    Fast rotation-aware coordinate parser for BIN's 37-page landscape Lampiran Rincian Formasi PDF.
+    Handles slight horizontal scan shifts across pages and normalizes common OCR glitches.
+    """
+    base_bounds = [59.0, 146.9, 313.4, 497.9, 550.4, 655.4]
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for pno, page in enumerate(doc, start=1):
+            rmat = page.rotation_matrix
+            words: list[tuple[float, float, str]] = []
+            for w in page.get_text("words"):
+                pt1 = pymupdf.Point(w[0], w[1]) * rmat
+                pt2 = pymupdf.Point(w[2], w[3]) * rmat
+                words.append((min(pt1.x, pt2.x), min(pt1.y, pt2.y), w[4]))
+            words.sort(key=lambda w: (round(w[1], 1), w[0]))
+
+            hdr_no = [w for w in words if w[0] < 80 and w[2] in ("NO", "No")]
+            hdr_jab = [w for w in words if w[2] == "JABATAN" and w[1] < 210]
+            hdr_y = (hdr_no[-1][1] + 22) if hdr_no else 95.0
+            dx = (hdr_no[-1][0] - 41.0) if hdr_no else 0.0
+            bounds = [b + dx for b in base_bounds]
+            if hdr_jab and hdr_no:
+                bounds[0] = (hdr_no[-1][0] + hdr_jab[-1][0]) / 2.0 - 2.0
+
+            def _col_idx(x: float) -> int:
+                for i, b in enumerate(bounds):
+                    if x < b:
+                        return i
+                return 6
+
+            lines: list[list[Any]] = []
+            for x0, y0, txt in words:
+                if y0 <= hdr_y or y0 > 555:
+                    continue
+                if not lines or abs(y0 - lines[-1][0]) > 4.5:
+                    lines.append([y0, [(x0, txt)]])
+                else:
+                    lines[-1][1].append((x0, txt))
+
+            for _, ws in lines:
+                cols: list[list[str]] = [[] for _ in range(7)]
+                for x0, txt in sorted(ws, key=lambda x: x[0]):
+                    cols[_col_idx(x0)].append(txt)
+                c0 = " ".join(cols[0]).strip()
+                if re.match(r"^\d{1,3}[.,]?$", c0):
+                    if cur is not None:
+                        entries.append(cur)
+                    cur = {
+                        "title": " ".join(cols[1]),
+                        "edu": " ".join(cols[2]),
+                        "location": " ".join(cols[3]),
+                        "total": parse_int_id(" ".join(cols[4])),
+                        "note": " ".join(cols[6]),
+                        "page": pno,
+                    }
+                elif cur is not None:
+                    joined_all = " ".join(" ".join(c) for c in cols).upper()
+                    if "TOTAL" in joined_all and any(t.isdigit() for t in cols[4]):
+                        continue
+                    if "KEPALA BADAN INTELIJEN" in joined_all or "SEKRETARIS UTAMA" in joined_all:
+                        continue
+                    if cols[1]:
+                        cur["title"] = (cur["title"] + " " + " ".join(cols[1])).strip()
+                    if cols[2]:
+                        cur["edu"] = (cur["edu"] + " " + " ".join(cols[2])).strip()
+                    if cols[3]:
+                        cur["location"] = (cur["location"] + " " + " ".join(cols[3])).strip()
+                    if cols[4] and not cur["total"]:
+                        cur["total"] = parse_int_id(" ".join(cols[4]))
+                    if cols[6]:
+                        cur["note"] = (cur["note"] + " " + " ".join(cols[6])).strip()
+        if cur is not None:
+            entries.append(cur)
+
+    cleaned: list[dict[str, Any]] = []
+    for item in entries:
+        title = _clean_bin_ocr_text(item["title"])
+        edu = _clean_bin_ocr_text(item["edu"]).replace(";", " | ")
+        loc = _clean_bin_ocr_text(item["location"]) or "Badan Intelijen Negara"
+        total = item["total"]
+        if not title or total <= 0:
+            continue
+        note = _clean_bin_ocr_text(item["note"])
+        cleaned.append({
+            "title": title,
+            "location": loc,
+            "edu": edu,
+            "umum": total,
+            "cum": 0,
+            "dis": 0,
+            "papua": 0,
+            "kalimantan": 0,
+            "total": total,
+            "page": item["page"],
+            "note": f"Persyaratan khusus/keterangan: {note}" if note else None,
+        })
+    return cleaned

@@ -5,7 +5,7 @@ import asyncio
 import json
 
 from . import db
-from .agencies import fetch_agency
+from .agencies import extract_agency_from_local_pdf, fetch_agency
 from .sscasn import fetch_all_agencies, persist_official_fetches, sync_sscasn
 from .store import init_storage
 
@@ -50,6 +50,26 @@ async def _run_cli(args: argparse.Namespace) -> None:
     elif args.cmd == "sync":
         out = await sync_sscasn(max_cache_age=60)
         print(json.dumps(out["report"], ensure_ascii=False, indent=2))
+    elif args.cmd == "ingest-pdf":
+        res = await asyncio.to_thread(
+            extract_agency_from_local_pdf,
+            args.agency_id,
+            args.pdf_path,
+            source_url=args.source_url,
+        )
+        await asyncio.to_thread(persist_official_fetches, {args.agency_id: res})
+        print(
+            json.dumps(
+                {
+                    "status": res["status"],
+                    "quota": res["agency"].get("quota"),
+                    "count": len(res["formations"]),
+                    "message": res["message"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
 
 
 def main() -> None:
@@ -59,6 +79,10 @@ def main() -> None:
     fetch_p = sub.add_parser("fetch", help="Fetch a single agency")
     fetch_p.add_argument("agency_id")
     sub.add_parser("sync", help="Run live SSCASN sync")
+    ingest_p = sub.add_parser("ingest-pdf", help="Extract and upsert a locally downloaded official agency PDF")
+    ingest_p.add_argument("agency_id")
+    ingest_p.add_argument("pdf_path")
+    ingest_p.add_argument("--source-url", default=None, help="Canonical official source URL of the PDF")
 
     args = parser.parse_args()
     init_storage()

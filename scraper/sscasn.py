@@ -836,6 +836,13 @@ def _aggregate_sscasn_formations(
 def _norm_match_key(value: str | None) -> str:
     text = clean_ws(value or "").lower()
     text = re.sub(r"^(?:jf|jabatan fungsional)\s+", "", text)
+    m = re.match(
+        r"^(ahli pertama|ahli muda|ahli madya|ahli utama|terampil|mahir|penyelia|pemula)\s*[-–—:]\s*(.+)$",
+        text,
+    )
+    if m:
+        text = f"{m.group(2)} {m.group(1)}"
+    text = re.sub(r"\basisten\s+(apoteker|statistisi)\s+terampil\b", r"\1 terampil", text)
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return text.strip()
 
@@ -1403,6 +1410,7 @@ async def sync_sscasn(
                     "selection": {"skd": "CAT BKN", "skb": None, "additional": None, "mode": "pending"},
                 }
 
+            agency_obj["url"] = spec.url
             agency_obj["status"] = "published"
             if agency_obj.get("quota") is None or sscasn_total > 0:
                 agency_obj["quota"] = sscasn_total
@@ -1445,6 +1453,8 @@ async def sync_sscasn(
                 continue
             spec = AGENCIES_BY_ID.get(agency_id)
             reconciled = dict(saved)
+            if spec:
+                reconciled["url"] = spec.url
             had_sscasn_rows = any(
                 f.get("agencyId") == agency_id and f.get("origin") in ("sscasn", "merged")
                 for f in rows_by_agency.get(agency_id, [])

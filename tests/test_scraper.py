@@ -1892,3 +1892,324 @@ def test_sync_sscasn_fetches_resolved_event_spf_url(monkeypatch):
     assert ("sscasn_event", sscasn.SSCASN_EVENT_URL) in requested
     assert ("sscasn_spf", f"{sscasn.SSCASN_SPF_BASE_URL}/evt-live-2026") in requested
     assert ("sscasn_tahapan", sscasn.SSCASN_TAHAPAN_URL) in requested
+
+
+def test_parse_dynamic_table_sparse_cells_and_kulifikasi_typo():
+    pages = ["No Nama Jabatan Kulifikasi Pendidikan Disabilitas Umum Jumlah Formasi"]
+    tables = [
+        (
+            1,
+            [
+                ["NO", "JABATAN", "KULIFIKASI PENDIDIKAN", "DISABILITAS", "UMUM", "JUMLAH", "UNIT KERJA"],
+                ["1", "Guru Ahli Pertama", "", "", "5", "5", "Ditjen GTK"],
+            ],
+        )
+    ]
+    entries = parse_dynamic_formation_tables(tables, pages)
+    assert len(entries) == 1
+    assert entries[0]["title"] == "Guru Ahli Pertama"
+    assert entries[0]["dis"] == 0
+    assert entries[0]["umum"] == 5
+    assert entries[0]["total"] == 5
+    assert entries[0]["location"] == "Ditjen GTK"
+
+
+def test_kemendikdasmen_aia_ssl_fallback_and_extractor(monkeypatch):
+    mem = _InMemoryStore()
+    _install_fake_db(monkeypatch, mem)
+
+    class _FakeResp:
+        def __init__(self, html: str, status: int = 200, headers=None, body: bytes | None = None):
+            self.status = status
+            self.headers = headers or {}
+            self.body = body if body is not None else html.encode("utf-8")
+            self._sel = Selector(html)
+
+        def css(self, query: str):
+            return self._sel.css(query)
+
+    fetch_calls: list[dict] = []
+
+    async def fake_async_get(url: str, **kwargs):
+        fetch_calls.append({"url": url, **kwargs})
+        if "verify" not in kwargs:
+            raise RuntimeError("curl: (60) SSL certificate problem: unable to get local issuer certificate")
+        return _FakeResp(
+            '<html><a href="/download/pdf/casn2026/Pengumuman%20Pengadaan%20CPNS%20TA%202026_lamp2.pdf">Pengumuman CPNS 2026</a></html>'
+        )
+
+    monkeypatch.setattr(agencies.AsyncFetcher, "get", fake_async_get)
+    monkeypatch.setattr(agencies, "_resolve_aia_ca_bundle", lambda url: "C:/tmp/fake_aia_bundle.pem")
+    monkeypatch.setattr(
+        agencies,
+        "_fetch_pdf_conditional",
+        AsyncMock(return_value=(b"%PDF-1.4 kemendikdasmen", {"sha256": "abc123"}, False)),
+    )
+    monkeypatch.setattr(
+        agencies,
+        "extract_pdf_pages_text",
+        lambda b: [
+            "PENGUMUMAN NOMOR 26289/B/MDM.A/KP.01.01/2026. IPK minimal 3,25. Jenjang S-1/D-IV.",
+            "SKD menggunakan CAT BKN. SKB terdiri dari CAT BKN dan praktik kerja.",
+        ],
+    )
+    monkeypatch.setattr(
+        agencies,
+        "parse_kemendikdasmen_pdf_tables",
+        lambda b: [
+            {
+                "title": "Guru Ahli Pertama - Guru Kelas",
+                "location": "Direktorat SD",
+                "edu": "S-1/D-IV",
+                "umum": 9,
+                "cum": 0,
+                "dis": 1,
+                "papua": 0,
+                "kalimantan": 0,
+                "total": 10,
+                "page": 16,
+            }
+        ],
+    )
+
+    out = asyncio.run(agencies.fetch_agency("kemendikdasmen"))
+    assert len(fetch_calls) == 2
+    assert fetch_calls[1]["verify"] == "C:/tmp/fake_aia_bundle.pem"
+    assert out["status"] == "published"
+    assert out["agency"]["quota"] == 10
+    assert out["agency"]["selection"]["mode"] == "cat_non_cat"
+    assert len(out["formations"]) == 1
+    assert out["formations"][0]["total"] == 10
+
+
+def test_bin_extractor_timeout_fallback_ocr_cleanup_and_selection(monkeypatch):
+    mem = _InMemoryStore()
+    _install_fake_db(monkeypatch, mem)
+
+    async def timeout_fetch_http(url: str, **kwargs):
+        raise SourceFetchError(f"ReadTimeout mengakses {url}")
+
+    monkeypatch.setattr(agencies, "_fetch_http", timeout_fetch_http)
+
+    peng_url = AGENCIES_BY_ID["bin"].source
+    form_url = agencies._BIN_FORMASI_URL
+
+    async def fake_cond(url: str, **kwargs):
+        if url == peng_url:
+            return b"%PDF-1.4 bin-pengumuman", {"sha256": "p1"}, False
+        if url == form_url:
+            return b"%PDF-1.4 bin-formasi", {"sha256": "f1"}, False
+        raise AssertionError(f"Unexpected PDF URL {url}")
+
+    monkeypatch.setattr(agencies, "_fetch_pdf_conditional", fake_cond)
+    monkeypatch.setattr(
+        agencies,
+        "extract_pdf_pages_text",
+        lambda b: [
+            "PENG-01/PANSEL CPNS/XI/2026. IPK minimal 3,30. Jenjang S-2/SLTA/SMK.",
+            "SKD menggunakan CAT BKN. SKB Non-CAT meliputi Tes Psikologi, Tes Kesehatan, Tes Kesegaran Jasmani, dan Litpers.",
+        ],
+    )
+    monkeypatch.setattr(
+        agencies,
+        "parse_bin_pdf_tables",
+        lambda b: [
+            {
+                "title": parsers._clean_bin_ocr_text("AS I STEN AGEN INTELIJEN"),
+                "location": "Deputi Bidang Intelijen",
+                "edu": parsers._clean_bin_ocr_text("D-111 MANAJEMEN"),
+                "umum": 4,
+                "cum": 0,
+                "dis": 0,
+                "papua": 0,
+                "kalimantan": 0,
+                "total": 4,
+                "page": 2,
+                "note": "Persyaratan khusus/keterangan: Tinggi badan minimal 165 cm",
+            }
+        ],
+    )
+
+    out = asyncio.run(agencies.fetch_agency("bin"))
+    assert out["status"] == "published"
+    assert out["agency"]["quota"] == 4
+    assert out["agency"]["selection"]["mode"] == "cat_non_cat"
+    assert "kesamaptaan" in (out["agency"]["selection"].get("note") or "")
+    assert len(out["agency"]["docs"]) >= 2
+    assert out["formations"][0]["title"] == "ASISTEN AGEN INTELIJEN"
+    assert out["formations"][0]["qualifications"][0]["degree"] == "D-III"
+    assert "Tinggi badan" in (out["formations"][0].get("placementNote") or "")
+
+
+def test_antibot_challenge_detection_and_registry_url_sync(monkeypatch):
+    class _BlockedResp:
+        status = 403
+        headers = {"x-ps-challenge": "1"}
+        body = b"<!doctype html><title>Proxy Suite Kemenimipas</title><script>fetch('/__rc/verify')</script>"
+
+        def css(self, query: str):
+            return []
+
+    monkeypatch.setattr(agencies.AsyncFetcher, "get", AsyncMock(return_value=_BlockedResp()))
+    monkeypatch.setattr(agencies, "_get_cached_tahapan_urls", lambda aid: [])
+
+    mem = _InMemoryStore(
+        initial_catalog={
+            "schemaVersion": 1,
+            "year": 2026,
+            "checkedAt": parsers.now_wib_date(),
+            "national": dict(store.DEFAULT_NATIONAL),
+            "agencies": [
+                {
+                    **AGENCIES_BY_ID["kemenimipas"].__dict__,
+                    "url": "https://kemenimipas.go.id/",
+                    "quota": 10629,
+                    "checkedAt": parsers.now_wib_date(),
+                    "year": 2026,
+                    "status": "published",
+                    "docs": [{"label": "Pengumuman", "url": "https://seleksicasn.kemenimipas.go.id/p.pdf", "format": "PDF", "category": "pengumuman"}],
+                    "selection": {"skd": "CAT BKN", "skb": "CAT BKN", "additional": None, "mode": "full_cat"},
+                    "sscasnVisible": True,
+                }
+            ],
+            "formasi": [],
+        }
+    )
+    _install_fake_db(monkeypatch, mem)
+
+    with pytest.raises(SourceFetchError, match="anti-bot"):
+        asyncio.run(agencies.fetch_agency("kemenimipas"))
+
+    async def fake_fetch_sscasn(url: str, cache_key: str, *, max_age_seconds: int = 120):
+        if cache_key == "sscasn_spf":
+            return {
+                "error": False,
+                "data": [
+                    {
+                        "instansi": "Kementerian Imigrasi dan Pemasyarakatan",
+                        "rekrutmen_id": "rek-imipas",
+                        "jenis_pengadaan": "CPNS",
+                        "nama_jabatan": "Penjaga Tahanan",
+                        "lokasi_formasi": "Kanwil",
+                        "nama_pendidikan": "SLTA Sederajat",
+                        "jenis_formasi": "UMUM",
+                        "jumlah": 100,
+                    }
+                ],
+            }, "live", None
+        return {"error": False, "data": []}, "live", None
+
+    monkeypatch.setattr(sscasn, "_fetch_sscasn_json", fake_fetch_sscasn)
+    sync_out = asyncio.run(sscasn.sync_sscasn())
+    synced_imipas = next(a for a in sync_out["catalog"]["agencies"] if a["id"] == "kemenimipas")
+    assert synced_imipas["url"] == "https://seleksicasn.kemenimipas.go.id/"
+
+
+def test_split_education_tokens_merges_wrapped_bullet_lines():
+    raw = "• S-1 Administrasi Publik\n• S-1 Administrasi\nNegara\n• S-1 Kebijakan Publik"
+    quals = parse_qualifications(raw)
+    assert [q["degree"] for q in quals] == ["S-1"]
+    assert quals[0]["majors"] == ["Administrasi Publik", "Administrasi Negara", "Kebijakan Publik"]
+
+
+def test_kemenimipas_pdf_extractor_title_matching_and_cli_ingest(monkeypatch, tmp_path):
+    pdf_path = tmp_path / "kemenimipas-2026.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 mock-kemenimipas")
+
+    mem = _InMemoryStore(
+        initial_catalog={
+            "schemaVersion": 1,
+            "year": 2026,
+            "checkedAt": parsers.now_wib_date(),
+            "national": dict(store.DEFAULT_NATIONAL),
+            "agencies": [
+                {
+                    **AGENCIES_BY_ID["kemenimipas"].__dict__,
+                    "quota": 54,
+                    "checkedAt": parsers.now_wib_date(),
+                    "year": 2026,
+                    "status": "published",
+                    "docs": [],
+                    "selection": {"skd": "CAT BKN", "skb": None, "additional": None, "mode": "pending"},
+                    "sscasnVisible": True,
+                }
+            ],
+            "formasi": [
+                {
+                    "id": "imipas-ssc-1",
+                    "agencyId": "kemenimipas",
+                    "title": "Administrator Kesehatan Ahli Pertama",
+                    "location": "UPT Lapas",
+                    "qualifications": [{"degree": "S-1", "majors": ["Kedokteran"]}],
+                    "allocations": [{"type": "Umum", "quota": 12}],
+                    "total": 12,
+                    "year": 2026,
+                    "checkedAt": parsers.now_wib_date(),
+                    "source": "https://sscasn.bkn.go.id/daftar-formasi",
+                    "section": "Data langsung SSCASN",
+                    "page": None,
+                    "origin": "sscasn",
+                },
+                {
+                    "id": "imipas-ssc-2",
+                    "agencyId": "kemenimipas",
+                    "title": "Asisten Apoteker Terampil",
+                    "location": "UPT Rutan",
+                    "qualifications": [{"degree": "D-III", "majors": ["Farmasi"]}],
+                    "allocations": [{"type": "Umum", "quota": 42}],
+                    "total": 42,
+                    "year": 2026,
+                    "checkedAt": parsers.now_wib_date(),
+                    "source": "https://sscasn.bkn.go.id/daftar-formasi",
+                    "section": "Data langsung SSCASN",
+                    "page": None,
+                    "origin": "sscasn",
+                },
+            ],
+        }
+    )
+    _install_fake_db(monkeypatch, mem)
+
+    monkeypatch.setattr(
+        agencies,
+        "extract_pdf_pages_text",
+        lambda b: [
+            "PENGUMUMAN NOMOR SDM/SA.02.01/19/2026. IPK paling sedikit 2,75. Akreditasi A. Usia 18 sampai 35 tahun. S-1/D-IV/D-III.",
+            "SKD menggunakan CAT BKN. SKB terdiri dari SKB CAT dan SKB Tambahan Tes Kesehatan, Wawancara, Praktik Kerja, Tes Kesamaptaan.",
+            "LAMPIRAN NO JABATAN KUALIFIKASI PENDIDIKAN ALOKASI KEBUTUHAN UNIT PENEMPATAN",
+        ],
+    )
+    monkeypatch.setattr(
+        agencies,
+        "extract_pdf_tables_for_pages",
+        lambda b, pages: [
+            (
+                3,
+                [
+                    ["NO", "JABATAN", "KUALIFIKASI PENDIDIKAN", "UMUM", "PUTRA/PUTRI LULUSAN TERBAIK", "PUTRA/PUTRI PAPUA", "PENYANDANG DISABILITAS", "JUMLAH KEBUTUHAN", "UNIT PENEMPATAN"],
+                    ["1", "Ahli Pertama - Administrator Kesehatan", "• S-1 Kedokteran", "12", "-", "-", "-", "12", "UPT"],
+                    ["2", "Terampil - Apoteker", "• D-III Farmasi", "42", "-", "-", "-", "42", "UPT"],
+                ],
+            )
+        ],
+    )
+    monkeypatch.setattr(store, "save_all_official_formations", lambda m: mem.cache.setdefault("_off", (m, {}, 0.0)))
+    monkeypatch.setattr(sscasn, "save_all_official_formations", lambda m: mem.cache.setdefault("_off", (m, {}, 0.0)))
+
+    args = Namespace(
+        cmd="ingest-pdf",
+        agency_id="kemenimipas",
+        pdf_path=str(pdf_path),
+        source_url="https://seleksicasn.kemenimipas.go.id/lampiran/3/lihat",
+    )
+    asyncio.run(cli._run_cli(args))
+
+    updated_agency = next(a for a in mem.catalog["agencies"] if a["id"] == "kemenimipas")
+    assert updated_agency["status"] == "published"
+    assert updated_agency["source"] == "https://seleksicasn.kemenimipas.go.id/lampiran/3/lihat"
+    assert updated_agency["selection"]["mode"] == "cat_non_cat"
+    assert any(d["category"] == "pengumuman" for d in updated_agency["docs"])
+    assert any(d["category"] == "formasi" and d.get("page") == 3 for d in updated_agency["docs"])
+    imipas_rows = [r for r in mem.catalog["formasi"] if r["agencyId"] == "kemenimipas"]
+    assert all(r["verification"]["status"] == "title_matched" for r in imipas_rows)
+    assert all(r["origin"] == "merged" for r in imipas_rows)

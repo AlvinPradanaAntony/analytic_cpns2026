@@ -4,11 +4,16 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import os
 import re
+import socket
+import ssl
+import tempfile
 import time
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
+import certifi
 import httpx
 from scrapling.fetchers import AsyncFetcher
 
@@ -31,8 +36,10 @@ from .parsers import (
     extract_requirements_summary,
     make_allocations,
     now_wib_date,
+    parse_bin_pdf_tables,
     parse_dynamic_formation_tables,
     parse_int_id,
+    parse_kemendikdasmen_pdf_tables,
     parse_qualifications,
     parse_summary_pages_text_fallback,
     select_formation_table_pages,
@@ -46,18 +53,111 @@ _AGENCY_SOURCE_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.
     "_AGENCY_SOURCE_CTX", default=None
 )
 _TAHAPAN_MEM_CACHE: tuple[dict[str, Any] | None, float] = (None, 0.0)
+_AIA_BUNDLE_CACHE: dict[str, str] = {}
 # Bump whenever PDF OCR or selection-stage extraction rules change so unchanged PDFs re-parse once.
-_PARSER_VERSION = 3
+_PARSER_VERSION = 4
 
 
 class SourceFetchError(RuntimeError):
     """Raised when an official agency source cannot be fetched or parsed."""
 
 
+def _is_missing_issuer_ssl_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return (
+        "unable to get local issuer certificate" in msg
+        or "certificate_verify_failed" in msg
+        or "ssl certificate problem" in msg
+    )
+
+
+def _resolve_aia_ca_bundle(url: str) -> str | None:
+    """
+    When an HTTPS server omits its intermediate CA certificate from the TLS handshake,
+    fetch the caIssuers AIA certificate advertised in the leaf cert and append it to
+    certifi's CA bundle while keeping strict hostname and chain verification enabled.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if parsed.scheme != "https" or not host:
+        return None
+    cached = _AIA_BUNDLE_CACHE.get(host)
+    if cached and os.path.exists(cached):
+        return cached
+    port = parsed.port or 443
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                der = ssock.getpeercert(binary_form=True)
+        if not der:
+            return None
+        leaf_pem = ssl.DER_cert_to_PEM_cert(der)
+        fd, leaf_path = tempfile.mkstemp(suffix=".pem", prefix="cpns_leaf_")
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                handle.write(leaf_pem)
+            decoded = ssl._ssl._test_decode_cert(leaf_path)
+        finally:
+            try:
+                os.unlink(leaf_path)
+            except OSError:
+                pass
+        aia_urls = [
+            u for u in (decoded.get("caIssuers") or ()) if isinstance(u, str) and u.startswith("http://")
+        ]
+        if not aia_urls:
+            return None
+        inter_pems: list[str] = []
+        with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+            for aia_url in aia_urls[:2]:
+                r = client.get(aia_url)
+                if r.status_code < 400 and r.content:
+                    if b"-----BEGIN CERTIFICATE-----" in r.content:
+                        inter_pems.append(r.content.decode("ascii", "ignore"))
+                    else:
+                        inter_pems.append(ssl.DER_cert_to_PEM_cert(r.content))
+        if not inter_pems:
+            return None
+        safe_host = re.sub(r"[^a-z0-9._-]+", "_", host.lower())
+        bundle_path = os.path.join(tempfile.gettempdir(), f"cpns2026_ca_{safe_host}.pem")
+        with open(certifi.where(), "r", encoding="utf-8") as base_f:
+            base_bundle = base_f.read()
+        with open(bundle_path, "w", encoding="utf-8") as out_f:
+            out_f.write(base_bundle)
+            out_f.write("\n# Intermediate CA resolved via AIA\n")
+            for pem in inter_pems:
+                out_f.write(pem)
+                if not pem.endswith("\n"):
+                    out_f.write("\n")
+        _AIA_BUNDLE_CACHE[host] = bundle_path
+        return bundle_path
+    except Exception:
+        return None
+
+
+def _check_antibot_response(url: str, status: int, headers: Any, body: bytes | None) -> None:
+    if status != 403:
+        return
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    snippet = body[:2500].decode("utf-8", "replace").lower() if body else ""
+    if (
+        hdrs.get("x-ps-challenge")
+        or hdrs.get("cf-mitigated") == "challenge"
+        or "proxy suite" in snippet
+        or "/__rc/verify" in snippet
+        or ("proof-of-work" in snippet and "challenge" in snippet)
+    ):
+        raise SourceFetchError(
+            f"Portal {url} diblokir mekanisme anti-bot / verifikasi tantangan (HTTP 403); pengambilan otomatis dihentikan."
+        )
+
+
 async def _fetch_http(
     url: str,
     *,
-
     timeout: int = 45,
     headers: dict[str, str] | None = None,
 ):
@@ -65,13 +165,35 @@ async def _fetch_http(
         resp = await AsyncFetcher.get(
             url,
             timeout=timeout,
-
             headers=headers,
             retries=2,
             retry_delay=1,
         )
     except Exception as exc:
-        raise SourceFetchError(f"Gagal mengakses {url}: {exc}") from exc
+        if _is_missing_issuer_ssl_error(exc):
+            ca_bundle = await asyncio.to_thread(_resolve_aia_ca_bundle, url)
+            if ca_bundle:
+                try:
+                    resp = await AsyncFetcher.get(
+                        url,
+                        timeout=timeout,
+                        headers=headers,
+                        retries=2,
+                        retry_delay=1,
+                        verify=ca_bundle,
+                    )
+                except Exception as retry_exc:
+                    raise SourceFetchError(f"Gagal mengakses {url}: {retry_exc}") from retry_exc
+            else:
+                raise SourceFetchError(f"Gagal mengakses {url}: {exc}") from exc
+        else:
+            raise SourceFetchError(f"Gagal mengakses {url}: {exc}") from exc
+    _check_antibot_response(
+        url,
+        resp.status,
+        getattr(resp, "headers", None),
+        getattr(resp, "body", b""),
+    )
     if resp.status == 429:
         retry_after = int(resp.headers.get("Retry-After") or 60)
         raise SourceFetchError(f"HTTP 429 (retry_after: {retry_after}) dari {url}")
@@ -433,6 +555,7 @@ def _parse_table_with_layout(
                 page=entry.get("page"),
                 checked_at=checked_at,
                 used_ids=used_ids,
+                placement_note=entry.get("note"),
             )
         )
     return formations
@@ -1283,12 +1406,13 @@ async def _download_pdf_bytes_with_meta(
     """Download a PDF file (including Google Drive share links and confirm pages) along with HTTP headers metadata."""
     fid = _gdrive_file_id(url)
     dl_url = f"https://drive.google.com/uc?export=download&id={fid}" if fid else url
-    try:
+
+    async def _download_via_httpx(verify_ctx: ssl.SSLContext | bool = True) -> tuple[bytes | None, dict[str, Any]]:
         async with httpx.AsyncClient(
             http2=True,
-
             timeout=timeout,
             follow_redirects=True,
+            verify=verify_ctx,
         ) as client:
             resp = await client.get(dl_url)
             if resp.status_code >= 400:
@@ -1322,7 +1446,18 @@ async def _download_pdf_bytes_with_meta(
                     if r2.status_code < 400 and r2.content[:4] == b"%PDF":
                         return r2.content, {"sha256": hashlib.sha256(r2.content).hexdigest()}
             return None, {}
-    except Exception:
+
+    try:
+        return await _download_via_httpx(True)
+    except Exception as exc:
+        if _is_missing_issuer_ssl_error(exc):
+            ca_bundle = await asyncio.to_thread(_resolve_aia_ca_bundle, dl_url)
+            if ca_bundle:
+                try:
+                    ssl_ctx = ssl.create_default_context(cafile=ca_bundle)
+                    return await _download_via_httpx(ssl_ctx)
+                except Exception:
+                    pass
         try:
             resp = await _fetch_http(dl_url, timeout=int(timeout))
             if resp.body[:4] == b"%PDF":
@@ -1353,12 +1488,12 @@ async def _fetch_pdf_conditional(
             cond_headers["If-None-Match"] = prev_meta["etag"]
         if prev_meta.get("last_modified"):
             cond_headers["If-Modified-Since"] = prev_meta["last_modified"]
-        try:
+        async def _cond_get(verify_ctx: ssl.SSLContext | bool = True) -> tuple[bytes | None, dict[str, Any], bool] | None:
             async with httpx.AsyncClient(
                 http2=True,
-
                 timeout=timeout,
                 follow_redirects=True,
+                verify=verify_ctx,
             ) as client:
                 resp = await client.get(url, headers=cond_headers)
                 if resp.status_code == 304:
@@ -1375,8 +1510,22 @@ async def _fetch_pdf_conditional(
                         ctx["new_resources"][url] = meta
                     unchanged = prev_meta.get("sha256") == meta["sha256"]
                     return resp.content, meta, unchanged
-        except Exception:
-            pass
+            return None
+
+        try:
+            res = await _cond_get(True)
+            if res is not None:
+                return res
+        except Exception as exc:
+            if _is_missing_issuer_ssl_error(exc):
+                ca_bundle = await asyncio.to_thread(_resolve_aia_ca_bundle, url)
+                if ca_bundle:
+                    try:
+                        res = await _cond_get(ssl.create_default_context(cafile=ca_bundle))
+                        if res is not None:
+                            return res
+                    except Exception:
+                        pass
 
     data, meta = await _download_pdf_bytes_with_meta(url, timeout=timeout)
 
@@ -1604,6 +1753,7 @@ def _build_dynamic_formations(
                 page=entry.get("page"),
                 checked_at=checked_at,
                 used_ids=used_ids,
+                placement_note=entry.get("note"),
             )
         )
     return formations
@@ -1996,6 +2146,9 @@ async def _extract_generic_portal(spec: AgencySpec, checked_at: str) -> tuple[di
         )
         return agency, formations
 
+    if not docs and fetch_error is not None:
+        raise fetch_error
+
     waiting_hint = _detect_waiting_hint(page_text)
     agency = _build_agency_payload(
         spec,
@@ -2010,6 +2163,354 @@ async def _extract_generic_portal(spec: AgencySpec, checked_at: str) -> tuple[di
     return agency, []
 
 
+_BIN_FORMASI_URL = "https://drive.google.com/file/d/1GDM6QraZrU69JPJt1EmR6Q6t02yXVNoO/view"
+
+
+async def _extract_kemendikdasmen(spec: AgencySpec, checked_at: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    pdf_url = spec.source
+    extra_docs: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    try:
+        page = await _fetch_http(spec.url, timeout=25)
+        for a in page.css("a"):
+            href = urljoin(spec.url, clean_ws(a.attrib.get("href", "")))
+            label = _extract_clean_text(a)
+            low = f"{label} {href}".lower()
+            if not href.startswith("https://"):
+                continue
+            if "casn2026" in low and ".pdf" in low and ("lamp" in low or "pengumuman" in low):
+                pdf_url = href
+            elif (
+                any(k in low for k in ("lamaran", "pernyataan", "persetujuan", "format", "kepdirjen"))
+                and (".pdf" in low or ".doc" in low)
+                and href not in seen_urls
+                and href != pdf_url
+            ):
+                seen_urls.add(href)
+                fmt = "DOCX" if ".doc" in low else "PDF"
+                extra_docs.append({"label": label or "Dokumen Tambahan CPNS Kemendikdasmen 2026", "url": href, "format": fmt})
+    except SourceFetchError:
+        pass
+
+    pdf_bytes, cached_res = await _try_reuse_cached_pdf_agency(pdf_url, checked_at)
+    if cached_res is not None:
+        return cached_res
+    assert pdf_bytes is not None
+
+    pages_text = await asyncio.to_thread(extract_pdf_pages_text, pdf_bytes)
+    raw_entries = await asyncio.to_thread(parse_kemendikdasmen_pdf_tables, pdf_bytes)
+    formations = _build_dynamic_formations(
+        raw_entries,
+        agency_id=spec.id,
+        source_url=pdf_url,
+        section="Lampiran I Pengumuman 26289/B/MDM.A/KP.01.01/2026",
+        checked_at=checked_at,
+    )
+    front_pages = pages_text[:15]
+    selection = detect_selection_from_pages(front_pages)
+    if selection.get("skd") is None:
+        selection["skd"] = "CAT BKN"
+    edu_note = extract_requirements_summary(front_pages)
+    docs = _merge_pdf_doc_sections(
+        [
+            {"label": "Pengumuman Pengadaan CPNS Kemendikdasmen TA 2026", "url": pdf_url, "format": "PDF"},
+            {"label": "Lampiran I Rincian Kebutuhan Jabatan & Penempatan", "url": pdf_url, "format": "PDF", "page": 16},
+            {"label": "Portal CASN Kemendikdasmen 2026", "url": spec.url, "format": "Portal", "category": "lainnya"},
+            *extra_docs[:4],
+        ],
+        pages_text,
+        pdf_url,
+    )
+    total_quota = sum(f["total"] or 0 for f in formations) or None
+    agency = _build_agency_payload(
+        spec,
+        status="published",
+        quota=total_quota,
+        source=pdf_url,
+        checked_at=checked_at,
+        docs=docs,
+        selection=selection,
+        education_note=edu_note,
+        fetch_note=f"Diekstrak via Scrapling + PyMuPDF ({len(pages_text)} halaman, {len(formations)} rincian formasi resmi).",
+    )
+    return agency, formations
+
+
+async def _extract_bin(spec: AgencySpec, checked_at: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    peng_url = spec.source
+    form_url = _BIN_FORMASI_URL
+    extra_docs: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    try:
+        page = await _fetch_http(spec.url, timeout=8)
+        for a in page.css("a"):
+            href = urljoin(spec.url, clean_ws(a.attrib.get("href", "")))
+            label = _extract_clean_text(a)
+            low = f"{label} {href}".lower()
+            if not href.startswith("https://"):
+                continue
+            if ("2026" in low or "cpns" in low) and (_gdrive_file_id(href) or ".pdf" in low or ".doc" in low):
+                if any(k in low for k in ("rincian", "formasi", "lampiran")) and "pengumuman" not in low:
+                    form_url = href
+                elif "pengumuman" in low and ("cpns" in low or "2026" in low):
+                    peng_url = href
+                elif href not in seen_urls and href not in (peng_url, form_url):
+                    seen_urls.add(href)
+                    fmt = "DOCX" if ".doc" in low else ("PDF (Drive)" if _gdrive_file_id(href) else "PDF")
+                    extra_docs.append({"label": label or "Dokumen CPNS BIN 2026", "url": href, "format": fmt})
+    except SourceFetchError:
+        pass
+
+    (peng_bytes, _, peng_not_mod), (form_bytes, _, form_not_mod) = await asyncio.gather(
+        _fetch_pdf_conditional(peng_url, timeout=60.0),
+        _fetch_pdf_conditional(form_url, timeout=60.0),
+    )
+
+    ctx = _AGENCY_SOURCE_CTX.get()
+    if (
+        peng_not_mod
+        and form_not_mod
+        and ctx
+        and ctx.get("prev_agency")
+        and ctx.get("prev_parser_version") == _PARSER_VERSION
+    ):
+        prev_agency = dict(ctx["prev_agency"])
+        prev_formations = ctx.get("prev_formations") or []
+        has_formations = bool(ctx.get("prev_has_formations"))
+        if prev_agency.get("source") == peng_url and (not has_formations or prev_formations):
+            prev_agency["checkedAt"] = checked_at
+            prev_agency["lastFetchNote"] = "Sumber resmi tidak berubah sejak pemeriksaan terakhir; pemindaian ulang PDF dilewati."
+            ctx["reused_cache"] = True
+            return prev_agency, prev_formations
+
+    if peng_bytes is None:
+        peng_bytes, peng_meta = await _download_pdf_bytes_with_meta(peng_url, timeout=60.0)
+        if peng_bytes and ctx is not None:
+            ctx["new_resources"][peng_url] = peng_meta
+    if form_bytes is None:
+        form_bytes, form_meta = await _download_pdf_bytes_with_meta(form_url, timeout=60.0)
+        if form_bytes and ctx is not None:
+            ctx["new_resources"][form_url] = form_meta
+
+    if not peng_bytes or not form_bytes:
+        raise SourceFetchError("Gagal mengunduh dokumen resmi Pengumuman atau Lampiran Formasi CPNS BIN 2026.")
+
+    peng_pages, raw_entries = await asyncio.gather(
+        asyncio.to_thread(extract_pdf_pages_text, peng_bytes),
+        asyncio.to_thread(parse_bin_pdf_tables, form_bytes),
+    )
+    formations = _build_dynamic_formations(
+        raw_entries,
+        agency_id=spec.id,
+        source_url=form_url,
+        section="Lampiran Pengumuman PENG-01/PANSEL CPNS/XI/2026",
+        checked_at=checked_at,
+    )
+    selection = detect_selection_from_pages(peng_pages)
+    if selection.get("skd") is None:
+        selection["skd"] = "CAT BKN"
+    edu_note = extract_requirements_summary(peng_pages)
+    docs = _merge_pdf_doc_sections(
+        [
+            {
+                "label": "Pengumuman Pengadaan CPNS BIN TA 2026 (PENG-01/PANSEL CPNS/XI/2026)",
+                "url": peng_url,
+                "format": "PDF (Drive)" if _gdrive_file_id(peng_url) else "PDF",
+                "category": "pengumuman",
+            },
+            {
+                "label": "Lampiran Rincian Formasi CPNS BIN TA 2026",
+                "url": form_url,
+                "format": "PDF (Drive)" if _gdrive_file_id(form_url) else "PDF",
+                "category": "formasi",
+            },
+            *extra_docs[:4],
+        ],
+        peng_pages,
+        peng_url,
+    )
+    total_quota = sum(f["total"] or 0 for f in formations) or None
+    agency = _build_agency_payload(
+        spec,
+        status="published",
+        quota=total_quota,
+        source=peng_url,
+        checked_at=checked_at,
+        docs=docs,
+        selection=selection,
+        education_note=edu_note,
+        fetch_note=f"Diekstrak dari dokumen resmi CPNS BIN 2026 ({len(peng_pages)} halaman pengumuman, {len(formations)} rincian formasi).",
+    )
+    return agency, formations
+
+
+def extract_kemenimipas_from_pdf(
+    spec: AgencySpec,
+    pdf_bytes: bytes,
+    *,
+    source_url: str,
+    checked_at: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse Kemenimipas TA 2026 CPNS announcement + appendix PDF bytes into agency & formation payloads."""
+    pages_text = extract_pdf_pages_text(pdf_bytes)
+    table_pages = [
+        i
+        for i, txt in enumerate(pages_text, start=1)
+        if "unit penempatan" in txt.lower() and "alokasi kebutuhan" in txt.lower()
+    ]
+    if not table_pages:
+        table_pages = list(range(1, len(pages_text) + 1))
+    formasi_start_page = table_pages[0]
+
+    tables = extract_pdf_tables_for_pages(pdf_bytes, table_pages)
+    raw_entries = parse_dynamic_formation_tables(tables, pages_text)
+    formations = _build_dynamic_formations(
+        raw_entries,
+        agency_id=spec.id,
+        source_url=source_url,
+        section="Lampiran Pengumuman SDM/SA.02.01/19/2026",
+        checked_at=checked_at,
+    )
+    selection = detect_selection_from_pages(pages_text)
+    if selection.get("skd") is None:
+        selection["skd"] = "CAT BKN"
+    edu_note = extract_requirements_summary(pages_text)
+    docs = [
+        {
+            "label": "Pengumuman Seleksi Pengadaan CPNS Kemenimipas TA 2026 (SDM/SA.02.01/19/2026)",
+            "url": source_url,
+            "format": "PDF",
+            "category": "pengumuman",
+        },
+        {
+            "label": "Lampiran Rincian Kebutuhan Jabatan & Kualifikasi Pendidikan",
+            "url": source_url,
+            "format": "PDF",
+            "page": formasi_start_page,
+            "category": "formasi",
+        },
+        {
+            "label": "Portal Seleksi CASN Kemenimipas 2026 (Format Surat Pernyataan)",
+            "url": spec.url,
+            "format": "Portal",
+            "category": "format_surat",
+            "note": "Format surat pernyataan diunduh pada laman seleksicasn.kemenimipas.go.id (ketentuan hlm. 5–6; jadwal hlm. 13–14).",
+        },
+    ]
+    total_quota = sum(f["total"] or 0 for f in formations) or None
+    quota_label = f"{total_quota:,}".replace(",", ".") if total_quota else "0"
+    agency = _build_agency_payload(
+        spec,
+        status="published",
+        quota=total_quota,
+        source=source_url,
+        checked_at=checked_at,
+        docs=docs,
+        selection=selection,
+        education_note=edu_note,
+        fetch_note=(
+            f"Diekstrak dari dokumen PDF resmi Kemenimipas ({len(pages_text)} halaman, "
+            f"{len(formations)} jenis kebutuhan jabatan, total {quota_label} formasi)."
+        ),
+    )
+    return agency, formations
+
+
+def extract_agency_from_local_pdf(
+    agency_id: str,
+    pdf_path: str,
+    *,
+    source_url: str | None = None,
+) -> dict[str, Any]:
+    """
+    Extract official agency metadata, selection stages, and formations from a locally
+    downloaded PDF (e.g. when the agency's portal gates automated scraping behind PoW).
+    """
+    spec = AGENCIES_BY_ID.get(agency_id)
+    if spec is None:
+        raise KeyError(f"Instansi '{agency_id}' tidak terdaftar.")
+
+    with open(pdf_path, "rb") as handle:
+        pdf_bytes = handle.read()
+    if pdf_bytes[:4] != b"%PDF":
+        raise SourceFetchError(f"Berkas lokal {pdf_path} bukan dokumen PDF yang valid.")
+
+    checked_at = now_wib_date()
+    resolved_source = clean_ws(source_url) or spec.source
+
+    if agency_id == "kemenimipas":
+        agency_obj, formations = extract_kemenimipas_from_pdf(
+            spec,
+            pdf_bytes,
+            source_url=resolved_source,
+            checked_at=checked_at,
+        )
+    else:
+        pages_text = extract_pdf_pages_text(pdf_bytes)
+        summary_pages, detail_pages = select_formation_table_pages(pages_text, max_pages=28)
+        target_pages = summary_pages or detail_pages or list(range(1, len(pages_text) + 1))
+        tables = extract_pdf_tables_for_pages(pdf_bytes, target_pages)
+        raw_entries = parse_dynamic_formation_tables(tables, pages_text)
+        formations = _build_dynamic_formations(
+            raw_entries,
+            agency_id=spec.id,
+            source_url=resolved_source,
+            section="Lampiran dokumen resmi instansi",
+            checked_at=checked_at,
+        )
+        selection = detect_selection_from_pages(pages_text)
+        if selection.get("skd") is None and pages_text:
+            selection["skd"] = "CAT BKN"
+        edu_note = extract_requirements_summary(pages_text)
+        docs = _merge_pdf_doc_sections(
+            [
+                {
+                    "label": f"Pengumuman Pengadaan CPNS {spec.short} 2026",
+                    "url": resolved_source,
+                    "format": "PDF",
+                    "category": "pengumuman",
+                }
+            ],
+            pages_text,
+            resolved_source,
+        )
+        total_quota = sum(f["total"] or 0 for f in formations) or None
+        agency_obj = _build_agency_payload(
+            spec,
+            status="published",
+            quota=total_quota,
+            source=resolved_source,
+            checked_at=checked_at,
+            docs=docs,
+            selection=selection,
+            education_note=edu_note,
+            fetch_note=f"Diekstrak dari PDF resmi lokal ({len(pages_text)} halaman, {len(formations)} rincian formasi).",
+        )
+
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    source_cache = (
+        {
+            "strategy": spec.strategy,
+            "parser_version": _PARSER_VERSION,
+            "checkedAt": checked_at,
+            "resources": {resolved_source: {"sha256": sha}},
+            "agency": agency_obj,
+            "has_formations": bool(formations),
+        }
+        if db.is_postgres_enabled()
+        else None
+    )
+    return {
+        "agency": agency_obj,
+        "formations": formations,
+        "checkedAt": checked_at,
+        "status": agency_obj["status"],
+        "unchanged": False,
+        "message": agency_obj.get("lastFetchNote") or "Impor PDF lokal selesai.",
+        "sourceCache": source_cache,
+    }
+
+
 EXTRACTORS = {
     "kemenkum": _extract_kemenkum,
     "bpk": _extract_bpk,
@@ -2021,6 +2522,8 @@ EXTRACTORS = {
     "bssn": _extract_bssn,
     "bpkp": _extract_bpkp,
     "kkp": _extract_kkp,
+    "kemendikdasmen": _extract_kemendikdasmen,
+    "bin": _extract_bin,
     "kemenkeu_api": _extract_kemenkeu_api,
     "portal": _extract_generic_portal,
 }
