@@ -2213,3 +2213,91 @@ def test_kemenimipas_pdf_extractor_title_matching_and_cli_ingest(monkeypatch, tm
     imipas_rows = [r for r in mem.catalog["formasi"] if r["agencyId"] == "kemenimipas"]
     assert all(r["verification"]["status"] == "title_matched" for r in imipas_rows)
     assert all(r["origin"] == "merged" for r in imipas_rows)
+
+
+def test_kemenag_extractor_rsc_http500_grid_parser_and_selection(monkeypatch):
+    import pymupdf
+
+    mem = _InMemoryStore()
+    _install_fake_db(monkeypatch, mem)
+
+    # Build a synthetic vector-grid Lampiran II PDF in memory
+    doc = pymupdf.open()
+    page = doc.new_page(width=792, height=612)
+    shape = page.new_shape()
+    for x in (30.8, 71.2, 187.4, 247.3, 305.5, 364.6, 545.0, 760.4):
+        shape.draw_rect(pymupdf.Rect(x - 0.5, 100.0, x + 0.5, 220.0))
+    for y in (100.0, 134.0, 180.0, 220.0):
+        shape.draw_rect(pymupdf.Rect(30.8, y - 0.5, 760.4, y + 0.5))
+    shape.finish(color=(0, 0, 0), fill=(0, 0, 0))
+    shape.commit()
+
+    page.insert_text((45, 118), "NO", fontsize=8)
+    page.insert_text((100, 118), "Jabatan", fontsize=8)
+    page.insert_text((205, 118), "Umum", fontsize=8)
+    page.insert_text((255, 118), "Disabilitas", fontsize=8)
+    page.insert_text((320, 118), "Papua", fontsize=8)
+    page.insert_text((420, 118), "Unit Penempatan", fontsize=8)
+    page.insert_text((600, 118), "Kualifikasi Pendidikan", fontsize=8)
+
+    page.insert_text((48, 155), "1", fontsize=8)
+    page.insert_text((76, 155), "DOSEN ASISTEN AHLI", fontsize=8)
+    page.insert_text((215, 155), "4", fontsize=8)
+    page.insert_text((275, 155), "1", fontsize=8)
+    page.insert_text((332, 155), "0", fontsize=8)
+    page.insert_text((370, 150), "KEMENTERIAN AGAMA | UIN AMBON", fontsize=7)
+    page.insert_text((550, 150), "S-2 MATEMATIKA ; S-2 STATISTIKA", fontsize=7)
+    lamp2_bytes = doc.tobytes()
+    doc.close()
+
+    peng_url = "https://cms2025.kemenag.go.id/storage/files/Pengumuman%20CPNS%20Kemenag%202026.pdf"
+    lamp1_url = "https://cms2025.kemenag.go.id/storage/files/Lampiran%20I%20CPNS%202026.pdf"
+    lamp2_url = "https://cms2025.kemenag.go.id/storage/files/Lampiran%20II%20CPNS%202026.pdf"
+
+    rsc_html = (
+        '<script>self.__next_f.push([1,"'
+        'https://cms2025.kemenag.go.id/storage/files/Pengumuman CPNS Kemenag 2026.pdf '
+        'https://cms2025.kemenag.go.id/storage/files/Lampiran I CPNS 2026.pdf '
+        'https://cms2025.kemenag.go.id/storage/files/Lampiran II CPNS 2026.pdf'
+        '"]);</script>'
+    ).encode("utf-8")
+
+    class _Http500RscResp:
+        status = 500
+        headers = {"content-type": "text/html"}
+        body = rsc_html
+
+    monkeypatch.setattr(agencies.AsyncFetcher, "get", AsyncMock(return_value=_Http500RscResp()))
+
+    async def fake_cond(url: str, **kwargs):
+        if url == peng_url:
+            return b"%PDF-1.7 pengumuman", {"sha256": "p2026"}, False
+        if url == lamp2_url:
+            return lamp2_bytes, {"sha256": "l2026"}, False
+        raise AssertionError(f"Unexpected conditional PDF URL {url}")
+
+    monkeypatch.setattr(agencies, "_fetch_pdf_conditional", fake_cond)
+    monkeypatch.setattr(
+        agencies,
+        "extract_pdf_pages_text",
+        lambda b: [
+            "PENGUMUMAN Nomor: 1/SJ/KP.00.1/Peng/11/2026. Usia paling rendah 18 tahun dan paling tinggi 35 tahun. "
+            "Tidak mengajukan pindah antar unit kerja maupun instansi pemerintah lain dengan alasan pribadi paling singkat selama 5 (lima) tahun.",
+            "SKD menggunakan CAT. SKB terdiri dari: CAT BKN, Praktik dan Sikap Kerja Berwawasan Moderasi Beragama, Wawancara Moderasi Beragama.",
+        ],
+    )
+
+    out = asyncio.run(agencies.fetch_agency("kemenag"))
+    assert out["status"] == "published"
+    assert out["agency"]["quota"] == 5
+    assert out["agency"]["source"] == peng_url
+    assert out["agency"]["selection"]["mode"] == "cat_non_cat"
+    assert "praktik kerja" in (out["agency"]["selection"].get("note") or "")
+    assert "wawancara" in (out["agency"]["selection"].get("note") or "")
+    assert "tidak pindah minimal 5 tahun" in (out["agency"]["educationNote"] or "")
+    assert "S-2" in (out["agency"]["educationNote"] or "")
+    assert any(d["category"] == "lainnya" and d["url"] == lamp1_url for d in out["agency"]["docs"])
+    assert any(d["category"] == "formasi" and d["url"] == lamp2_url for d in out["agency"]["docs"])
+    assert len(out["formations"]) == 1
+    assert out["formations"][0]["total"] == 5
+    assert out["formations"][0]["qualifications"] == [{"degree": "S-2", "majors": ["Matematika", "Statistika"]}]

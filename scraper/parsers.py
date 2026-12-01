@@ -121,7 +121,7 @@ def split_education_tokens(raw: str) -> list[str]:
     text = re.sub(r"(?m)^\s*[-•]\s*", "", text)
     text = re.sub(r"\s+[-•]\s+(?=(?:S-?\d|D-?(?:I|II|III|IV)|Profesi|SLTA|SMA|SMK|Dokter))", "\n", text, flags=re.I)
     text = re.sub(
-        r"\s*(?:\||/|,)\s*(?=(?:S-?\d|D-?(?:I|II|III|IV)|Profesi|SLTA|SMA|SMK|Madrasah|Dokter|Spesialis|Sub\s*spesialis))",
+        r"\s*(?:\||/|;|,)\s*(?=(?:S-?\d|D-?(?:I|II|III|IV)|Profesi|SLTA|SMA|SMK|Madrasah|Dokter|Spesialis|Sub\s*spesialis))",
         "\n",
         text,
         flags=re.I,
@@ -706,7 +706,7 @@ _NON_CAT_KEYWORDS = (
     (r"(?:tes|ujian|seleksi|aspek)\s+psikologi(?:\s+lanjutan)?|\bpsikotes\b|(?:,\s*|\bdan\s+|\d+[.)]\s*|[a-z][.)]\s*)psikologi\b", "psikologi/psikotes"),
     (r"(?:tes|ujian|pemeriksaan)\s+psikiatri|\bpsikiatri\b", "psikiatri"),
     (r"(?:tes|ujian|seleksi)?\s*wawancara(?:\s+(?:pengguna|substansi|kompetensi|user|panel|mendalam))?", "wawancara"),
-    (r"praktik\s+(?:kerja|mengajar|micro\s*teaching)|micro\s*teaching|\bsimulasi(?:\s+(?:mengajar|kerja))?\b", "praktik kerja"),
+    (r"(?:praktik(?:\s+dan\s+sikap)?|uji|tes)\s+(?:kerja|mengajar|micro\s*teaching)|micro\s*teaching|\bsimulasi(?:\s+(?:mengajar|kerja))?\b", "praktik kerja"),
     (r"\brikkes\b|(?:pemeriksaan|tes|ujian|seleksi)\s+kesehatan(?:\s+(?:fisik|jiwa|jasmani|rohani|dan\s+psikis))?|\btkk\b|kriteria\s+kesehatan", "tes kesehatan"),
     (r"kesamaptaan(?:\s+jasmani)?|tes\s+kebugaran|kesegaran\s+jasmani", "kesamaptaan"),
     (r"\blitpers\b|penelitian\s+personel", "litpers"),
@@ -974,7 +974,7 @@ def extract_requirements_summary(pages_text: list[str], html_text: str = "") -> 
 
     # 5. Placement / service commitment
     bond_match = re.search(
-        r"tidak\s+(?:mengajukan\s+)?pindah[^.\n]{0,60}?(?:paling singkat|minimal|sekurang-kurangnya)\s*(\d+)\s*(?:\([^)]+\))?\s*tahun",
+        r"tidak\s+(?:mengajukan\s+)?pindah[^.\n]{0,100}?(?:paling singkat|minimal|sekurang-kurangnya)(?:\s*selama)?\s*(\d+)\s*(?:\([^)]+\))?\s*tahun",
         joined,
         re.I,
     )
@@ -1205,3 +1205,78 @@ def parse_bin_pdf_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
             "note": f"Persyaratan khusus/keterangan: {note}" if note else None,
         })
     return cleaned
+
+
+def parse_kemenag_pdf_tables(pdf_bytes: bytes) -> list[dict[str, Any]]:
+    """
+    Vector-grid coordinate parser for Kemenag Lampiran II Rincian Formasi PDF (171 pages,
+    2,319 rows). Uses exact horizontal/vertical ruling lines from page drawings so
+    multi-line Unit Penempatan and Kualifikasi Pendidikan never bleed across rows (< 1s).
+    """
+    default_bounds = [71.2, 187.4, 247.3, 305.5, 364.6, 545.0]
+    entries: list[dict[str, Any]] = []
+
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for pno, page in enumerate(doc, start=1):
+            xs: list[float] = []
+            ys: list[float] = []
+            for d in page.get_drawings():
+                for it in d["items"]:
+                    if it[0] == "re":
+                        r = it[1]
+                        if r.height > 50 and r.width < 5:
+                            xs.append((r.x0 + r.x1) / 2.0)
+                        elif r.width > 200 and r.height < 5:
+                            ys.append((r.y0 + r.y1) / 2.0)
+
+            dedup_x: list[float] = []
+            for x in sorted(xs):
+                if not dedup_x or x - dedup_x[-1] > 3.0:
+                    dedup_x.append(x)
+            dedup_y: list[float] = []
+            for y in sorted(ys):
+                if not dedup_y or y - dedup_y[-1] > 3.0:
+                    dedup_y.append(y)
+
+            bounds = dedup_x[1:7] if len(dedup_x) >= 7 else default_bounds
+            if len(dedup_y) < 2:
+                continue
+
+            row_buckets: list[list[list[tuple[float, float, str]]]] = [
+                [[] for _ in range(7)] for _ in range(len(dedup_y) - 1)
+            ]
+            for w in page.get_text("words"):
+                xc = (w[0] + w[2]) / 2.0
+                yc = (w[1] + w[3]) / 2.0
+                for ri in range(len(dedup_y) - 1):
+                    if dedup_y[ri] <= yc <= dedup_y[ri + 1]:
+                        ci = next((i for i, b in enumerate(bounds) if xc < b), 6)
+                        row_buckets[ri][ci].append((w[1], w[0], w[4]))
+                        break
+
+            for cols in row_buckets:
+                cell_texts = [
+                    clean_ws(" ".join(t[2] for t in sorted(cw, key=lambda t: (round(t[0] / 3.0), t[1]))))
+                    for cw in cols
+                ]
+                if not re.match(r"^\d{1,4}$", cell_texts[0]):
+                    continue
+                umum = parse_int_id(cell_texts[2])
+                dis = parse_int_id(cell_texts[3])
+                papua = parse_int_id(cell_texts[4])
+                total = umum + dis + papua
+                if not cell_texts[1] or total <= 0:
+                    continue
+                entries.append({
+                    "title": cell_texts[1],
+                    "location": cell_texts[5] or "Kementerian Agama",
+                    "edu": cell_texts[6],
+                    "umum": umum,
+                    "cum": 0,
+                    "dis": dis,
+                    "papua": papua,
+                    "kalimantan": 0,
+                    "total": total,
+                    "page": pno,
+                })
+    return entries

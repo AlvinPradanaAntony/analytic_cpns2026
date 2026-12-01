@@ -11,7 +11,7 @@ import ssl
 import tempfile
 import time
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import certifi
 import httpx
@@ -39,6 +39,7 @@ from .parsers import (
     parse_bin_pdf_tables,
     parse_dynamic_formation_tables,
     parse_int_id,
+    parse_kemenag_pdf_tables,
     parse_kemendikdasmen_pdf_tables,
     parse_qualifications,
     parse_summary_pages_text_fallback,
@@ -55,7 +56,7 @@ _AGENCY_SOURCE_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.
 _TAHAPAN_MEM_CACHE: tuple[dict[str, Any] | None, float] = (None, 0.0)
 _AIA_BUNDLE_CACHE: dict[str, str] = {}
 # Bump whenever PDF OCR or selection-stage extraction rules change so unchanged PDFs re-parse once.
-_PARSER_VERSION = 4
+_PARSER_VERSION = 5
 
 
 class SourceFetchError(RuntimeError):
@@ -1461,7 +1462,13 @@ async def _download_pdf_bytes_with_meta(
         try:
             resp = await _fetch_http(dl_url, timeout=int(timeout))
             if resp.body[:4] == b"%PDF":
-                return resp.body, {"sha256": hashlib.sha256(resp.body).hexdigest()}
+                meta = {"sha256": hashlib.sha256(resp.body).hexdigest()}
+                hdrs = getattr(resp, "headers", None) or {}
+                if hdrs.get("etag"):
+                    meta["etag"] = hdrs["etag"]
+                if hdrs.get("last-modified"):
+                    meta["last_modified"] = hdrs["last-modified"]
+                return resp.body, meta
             return None, {}
         except Exception:
             return None, {}
@@ -2511,6 +2518,148 @@ def extract_agency_from_local_pdf(
     }
 
 
+_KEMENAG_LAMP1_URL = (
+    "https://cms2025.kemenag.go.id/storage/files/Lampiran%20I%20Pengumuman%20CPNS%20Tahun%20Anggaran%202026.pdf"
+)
+_KEMENAG_LAMP2_URL = (
+    "https://cms2025.kemenag.go.id/storage/files/Lampiran%20II%20Pengumuman%20CPNS%20Tahun%20Anggaran%202026.pdf"
+)
+
+
+async def _extract_kemenag(spec: AgencySpec, checked_at: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    peng_url = spec.source
+    lamp1_url = _KEMENAG_LAMP1_URL
+    lamp2_url = _KEMENAG_LAMP2_URL
+    extra_docs: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    try:
+        # kemenag.go.id Next.js SSR page may return status 500 while embedding full RSC "files" JSON
+        resp = await AsyncFetcher.get(spec.url, timeout=20, retries=2, retry_delay=1)
+        _check_antibot_response(
+            spec.url,
+            resp.status,
+            getattr(resp, "headers", None),
+            getattr(resp, "body", b""),
+        )
+        html = (getattr(resp, "body", b"") or b"").decode("utf-8", "replace")
+        for raw_pdf in re.findall(
+            r'https://cms2025\.kemenag\.go\.id/storage/files/(?:(?!\.pdf)[^"\'<>\\])+\.pdf',
+            html,
+            re.I,
+        ):
+            full_pdf = quote(clean_ws(raw_pdf), safe=":/%?&=#()")
+            low = raw_pdf.lower()
+            if "lampiran ii" in low:
+                lamp2_url = full_pdf
+            elif "lampiran i" in low:
+                lamp1_url = full_pdf
+            elif "pengumuman" in low and ("2026" in low or "cpns" in low):
+                peng_url = full_pdf
+            elif full_pdf not in seen_urls and full_pdf not in (peng_url, lamp1_url, lamp2_url):
+                seen_urls.add(full_pdf)
+                extra_docs.append({"label": unquote(full_pdf.rsplit("/", 1)[-1]), "url": full_pdf, "format": "PDF"})
+    except SourceFetchError:
+        raise
+    except Exception:
+        pass
+
+    (peng_bytes, _, peng_not_mod), (lamp2_bytes, _, lamp2_not_mod) = await asyncio.gather(
+        _fetch_pdf_conditional(peng_url, timeout=60.0),
+        _fetch_pdf_conditional(lamp2_url, timeout=60.0),
+    )
+
+    ctx = _AGENCY_SOURCE_CTX.get()
+    if (
+        peng_not_mod
+        and lamp2_not_mod
+        and ctx
+        and ctx.get("prev_agency")
+        and ctx.get("prev_parser_version") == _PARSER_VERSION
+    ):
+        prev_agency = dict(ctx["prev_agency"])
+        prev_formations = ctx.get("prev_formations") or []
+        has_formations = bool(ctx.get("prev_has_formations"))
+        if prev_agency.get("source") == peng_url and (not has_formations or prev_formations):
+            prev_agency["checkedAt"] = checked_at
+            prev_agency["lastFetchNote"] = "Sumber resmi tidak berubah sejak pemeriksaan terakhir; pemindaian ulang PDF dilewati."
+            ctx["reused_cache"] = True
+            return prev_agency, prev_formations
+
+    if peng_bytes is None:
+        peng_bytes, peng_meta = await _download_pdf_bytes_with_meta(peng_url, timeout=60.0)
+        if peng_bytes and ctx is not None:
+            ctx["new_resources"][peng_url] = peng_meta
+    if lamp2_bytes is None:
+        lamp2_bytes, lamp2_meta = await _download_pdf_bytes_with_meta(lamp2_url, timeout=60.0)
+        if lamp2_bytes and ctx is not None:
+            ctx["new_resources"][lamp2_url] = lamp2_meta
+
+    if not peng_bytes or not lamp2_bytes:
+        raise SourceFetchError("Gagal mengunduh dokumen resmi Pengumuman atau Lampiran II CPNS Kemenag 2026.")
+
+    peng_pages, raw_entries = await asyncio.gather(
+        asyncio.to_thread(extract_pdf_pages_text, peng_bytes),
+        asyncio.to_thread(parse_kemenag_pdf_tables, lamp2_bytes),
+    )
+    formations = _build_dynamic_formations(
+        raw_entries,
+        agency_id=spec.id,
+        source_url=lamp2_url,
+        section="Lampiran II Pengumuman 1/SJ/KP.00.1/Peng/11/2026",
+        checked_at=checked_at,
+    )
+    selection = detect_selection_from_pages(peng_pages)
+    if selection.get("skd") is None:
+        selection["skd"] = "CAT BKN"
+    edu_sample = " ".join(e.get("edu", "") for e in raw_entries[:40])
+    edu_note = extract_requirements_summary(peng_pages, html_text=edu_sample)
+    docs = [
+        {
+            "label": "Pengumuman Pengadaan CPNS Kemenag TA 2026 (1/SJ/KP.00.1/Peng/11/2026)",
+            "url": peng_url,
+            "format": "PDF",
+            "category": "pengumuman",
+        },
+        {
+            "label": "Lampiran I Jadwal Pelaksanaan Seleksi CPNS Kemenag 2026",
+            "url": lamp1_url,
+            "format": "PDF",
+            "category": "lainnya",
+        },
+        {
+            "label": "Lampiran II Rincian Formasi CPNS Kemenag TA 2026",
+            "url": lamp2_url,
+            "format": "PDF",
+            "page": 1,
+            "category": "formasi",
+        },
+        {
+            "label": "Surat Lamaran dan Pernyataan via SSCASN BKN",
+            "url": "https://daftar-sscasn.bkn.go.id/",
+            "format": "Portal",
+            "category": "format_surat",
+            "note": "Diunduh langsung dari portal daftar-sscasn.bkn.go.id dengan meterai/e-meterai Rp10.000 (ketentuan hlm. 4).",
+        },
+        *extra_docs[:3],
+    ]
+    total_quota = sum(f["total"] or 0 for f in formations) or None
+    agency = _build_agency_payload(
+        spec,
+        status="published",
+        quota=total_quota,
+        source=peng_url,
+        checked_at=checked_at,
+        docs=docs,
+        selection=selection,
+        education_note=edu_note,
+        fetch_note=(
+            f"Diekstrak via Scrapling + PyMuPDF ({len(peng_pages)} hlm pengumuman OCR, "
+            f"{len(formations)} rincian formasi dari Lampiran II)."
+        ),
+    )
+    return agency, formations
+
+
 EXTRACTORS = {
     "kemenkum": _extract_kemenkum,
     "bpk": _extract_bpk,
@@ -2524,6 +2673,7 @@ EXTRACTORS = {
     "kkp": _extract_kkp,
     "kemendikdasmen": _extract_kemendikdasmen,
     "bin": _extract_bin,
+    "kemenag": _extract_kemenag,
     "kemenkeu_api": _extract_kemenkeu_api,
     "portal": _extract_generic_portal,
 }

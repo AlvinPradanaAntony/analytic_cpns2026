@@ -16,6 +16,7 @@ FetchStrategy = Literal[
     "kkp",
     "kemendikdasmen",
     "bin",
+    "kemenag",
     "kemenkeu_api",
     "portal",
 ]
@@ -185,9 +186,9 @@ AGENCY_REGISTRY: tuple[AgencySpec, ...] = (
         short="Kemenag",
         group="Kementerian",
         sscasn_name="Kementerian Agama",
-        url="https://casn.kemenag.go.id/",
-        source="https://casn.kemenag.go.id/",
-        strategy="portal",
+        url="https://kemenag.go.id/informasi/pengumuman-pengadaan-calon-pegawai-negeri-sipil-kementerian-agama-republik-indonesia-tahun-anggaran-2026",
+        source="https://cms2025.kemenag.go.id/storage/files/Pengumuman%20tentang%20Pengadaan%20Calon%20Pegawai%20Negeri%20Sipil%20Kementerian%20Agama%20Tahun%20Anggaran%202026.pdf",
+        strategy="kemenag",
     ),
     AgencySpec(
         id="kemenkeu",
