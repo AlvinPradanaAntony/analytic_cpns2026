@@ -256,10 +256,9 @@ export function FormationResults({
             </Button>
           </div>
           <div id="formation-filters" hidden={!filtersOpen}>
-            {filtersOpen && <m.div className={`mt-3.25 grid gap-2.75 border-t border-line pt-3.25 ${fixedAgencyId ? 'grid-cols-4 filters-stacked:grid-cols-2 compact:grid-cols-1' : 'grid-cols-3 compact:grid-cols-2'}`}
+            {filtersOpen && <m.div className={`mt-3.25 grid gap-2.75 border-t border-line pt-3.25 filters-stacked:grid-cols-2 compact:grid-cols-1 ${fixedAgencyId ? 'grid-cols-4' : 'grid-cols-3'}`}
               initial={reduced ? false : { opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduced ? 0 : motionDuration.control }}>
               {fields.map(([field, label, all, options]) => <ComboBox key={field} label={label} all={all} options={options}
-                className={!fixedAgencyId && (field === 'jurusan' || field === 'tahapan') ? 'compact:col-span-2' : undefined}
                 value={field === 'tahapan' ? tahapan : params.get(field) || ''} onChange={(value) => setFilter(field, value)} />)}
             </m.div>}
           </div>

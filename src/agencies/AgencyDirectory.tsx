@@ -30,7 +30,7 @@ export function AgencyDirectory({ data }: { data: Catalog }) {
   const published = data.agencies.filter(hasOfficialAnnouncement).length
   return <>
     <PageHeading title="Direktori instansi" description={'Telusuri kanal, pengumuman, dan rincian formasi dari ' + formatNumber(data.agencies.length) + ' instansi di katalog.'} />
-    <Panel className={`${toolbarColumns} px-4.5 py-3.75`} role="search" aria-label="Cari instansi">
+    <Panel className={`${toolbarColumns} p-panel-inset`} role="search" aria-label="Cari instansi">
       <SearchField id="agency-search" label="Nama instansi" placeholder="Contoh: BPK" value={query} onChange={(value) => { setQuery(value); setPage(1) }} />
       <ComboBox label="Status pengumuman" all="Semua status" options={agencyStatuses} value={status} onChange={(value) => { setStatus(value); setPage(1) }} />
     </Panel>

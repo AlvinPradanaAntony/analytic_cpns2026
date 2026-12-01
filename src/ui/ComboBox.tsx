@@ -138,7 +138,7 @@ export function ComboBox({ label, all, options, value, onChange, freeText = fals
           else setDraft(event.target.value)
         }}
       />
-      <button className="group grid min-h-10.5 w-9.75 shrink-0 cursor-pointer place-items-center rounded-r-lg hover:bg-tint"
+      <button className="group grid min-h-10.5 w-9.75 shrink-0 cursor-pointer place-items-center rounded-r-lg hover:bg-tint tablet:min-h-touch tablet:w-touch"
         type="button" tabIndex={-1} aria-expanded={open} aria-label={open ? 'Tutup pilihan ' + label : 'Buka pilihan ' + label}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {

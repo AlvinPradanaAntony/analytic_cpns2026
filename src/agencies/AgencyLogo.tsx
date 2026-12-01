@@ -3,8 +3,8 @@ import assets from '../agency-logos.json'
 import type { Agency } from '../catalog'
 
 const logoSizes = {
-  directory: { frame: 'size-14.5 rounded-xl', image: 'size-touch' },
-  heading: { frame: 'size-18 rounded-xl stacked:size-14', image: 'size-13 stacked:size-10.5' },
+  directory: { frame: 'size-14.5 rounded-xl compact:size-11', image: 'size-touch compact:size-8' },
+  heading: { frame: 'size-18 rounded-xl stacked:size-14 compact:size-12', image: 'size-13 stacked:size-10.5 compact:size-9' },
   compact: { frame: 'size-9 rounded-lg', image: 'size-6.75' },
 }
 

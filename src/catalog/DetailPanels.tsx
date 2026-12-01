@@ -30,6 +30,22 @@ export function DetailPanel({ title, children }: { title: string; children: Reac
   </Panel>
 }
 
+export function RequirementsPanel({ agency, title = 'Ringkasan persyaratan' }: {
+  agency: Pick<Agency, 'educationNote' | 'docs'>; title?: string
+}) {
+  const requirements = (agency.educationNote ?? '').trim().replace(/ sesuai pengumuman resmi\.$/i, '')
+    .split(';').map((item) => item.trim()).filter(Boolean)
+  if (!requirements.length) return null
+
+  const announcement = agency.docs.find((doc) => doc.category === 'pengumuman')
+  return <DetailPanel title={title}>
+    <ul className="grid max-w-page-copy list-disc grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-x-6 gap-y-1.75 pl-4.5 text-note marker:text-accent" role="list">
+      {requirements.map((item, index) => <li key={index}>{item.charAt(0).toLocaleUpperCase('id-ID') + item.slice(1)}</li>)}
+    </ul>
+    {announcement && <External className={`mt-1.5 ${sourceLink}`} url={announcement.url} page={announcement.page}>Baca pengumuman resmi</External>}
+  </DetailPanel>
+}
+
 export function DetailRow({ label, children }: { label: string; children: ReactNode }) {
   return <div className="grid grid-cols-2 gap-2 border-b border-line py-2.25 text-note">
     <dt className="text-muted">{label}</dt>
@@ -71,7 +87,7 @@ export function SelectionPanel({ selection, url }: { selection: Agency['selectio
   </DetailPanel>
 }
 
-export function Documents({ agency }: { agency: Agency }) {
+export function Documents({ agency, showSourceNote = false }: { agency: Agency; showSourceNote?: boolean }) {
   return <DetailPanel title="Dokumen resmi">
     {agency.docs.length ? <ul role="list">{agency.docs.map((doc) => <li className="flex items-start gap-2.25 border-b border-line py-1.5" key={doc.label + doc.url + (doc.page ?? '')}>
       <Icon className="mt-2.5 text-accent" name="document" size={18} />
@@ -81,5 +97,14 @@ export function Documents({ agency }: { agency: Agency }) {
       </div>
     </li>)}</ul> : <p className={detailNote}>Dokumen pengadaan belum ditemukan di kanal resmi instansi.</p>}
     <External className={`mt-1.5 ${sourceLink}`} url={agency.url}>Buka kanal resmi {agency.short}</External>
+    {showSourceNote && agency.lastFetchNote && (
+      <details className="group border-t border-line">
+        <summary className="flex min-h-touch cursor-pointer list-none items-center gap-2 text-control font-bold text-accent hover:underline [&::-webkit-details-marker]:hidden">
+          <Icon name="down" size={16} className="group-open:rotate-180" />
+          Catatan pemeriksaan sumber
+        </summary>
+        <p className="text-note text-muted">{agency.lastFetchNote}</p>
+      </details>
+    )}
   </DetailPanel>
 }

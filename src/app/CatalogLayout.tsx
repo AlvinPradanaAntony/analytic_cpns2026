@@ -8,11 +8,11 @@ import { pathFor } from './routes'
 const navPill = [
   'fixed z-8 grid rounded-full border border-nav-border bg-dark shadow-navigation',
   'desktop:top-1/2 desktop:left-4.75 desktop:w-14.5 desktop:-translate-y-1/2 desktop:gap-1 desktop:p-1.5',
-  'tablet:top-2.5 tablet:left-1/2 tablet:w-max tablet:max-w-nav tablet:-translate-x-1/2 tablet:auto-cols-fr tablet:grid-flow-col tablet:gap-0.75 tablet:p-1',
+  'tablet:top-2 tablet:left-1/2 tablet:w-catalog-width-tablet tablet:max-w-nav tablet:-translate-x-1/2 tablet:grid-cols-3 tablet:gap-0.75 tablet:p-1',
 ].join(' ')
 
 const navLink = [
-  'group relative flex min-h-touch items-center justify-center gap-1.25 rounded-full font-label text-on-dark tablet:px-3.5 tablet:text-label',
+  'group relative flex min-h-touch items-center justify-center gap-1.25 rounded-full font-label text-on-dark tablet:px-1 tablet:text-control narrow:gap-1 narrow:text-label',
   'hover:bg-nav-hover focus-visible:outline-offset-2 focus-visible:outline-lime',
   'aria-[current=page]:bg-lime aria-[current=page]:text-dark aria-[current=page]:hover:bg-lime aria-[current=page]:[&_rect]:fill-current/34',
   'motion-safe:transition-colors',
@@ -47,10 +47,10 @@ function Header({ section }: { section: string }) {
     { route: 'instansi', label: 'Instansi', icon: 'building' },
     { route: 'sscasn', label: 'SSCASN', icon: 'server' },
   ] as const
-  return <header className={`${contentWidth} flex min-h-20.25 items-center justify-between gap-3 tablet:min-h-33 tablet:pt-18.75 compact:min-h-29 compact:pt-16.25 narrow:gap-1.5`}>
-    <a className="inline-flex min-h-touch items-center gap-2.5 font-display text-xl leading-none font-semibold whitespace-nowrap compact:gap-1.5 compact:text-base narrow:text-body narrow:tracking-tight"
+  return <header className={`${contentWidth} flex min-h-20.25 items-center justify-between gap-3 tablet:flex-wrap tablet:gap-y-1 tablet:pt-19.5 tablet:pb-2 narrow:gap-x-1.5`}>
+    <a className="inline-flex min-h-touch min-w-0 items-center gap-2.5 font-display text-xl leading-tight font-semibold compact:flex-1 compact:gap-1.5 compact:text-base narrow:text-body"
       href={pathFor('formasi')} aria-label="Formasi CPNS 2026">
-      <span className="grid size-9.5 place-items-center rounded-control rounded-br-sm bg-primary text-lime compact:size-7.75 compact:rounded-lg compact:rounded-br-xs narrow:size-6.75">
+      <span className="grid size-9.5 shrink-0 place-items-center rounded-control rounded-br-sm bg-primary text-lime compact:size-7.75 compact:rounded-lg compact:rounded-br-xs">
         <Icon name="archive" className="size-4.75 compact:size-3.75" />
       </span>
       <span>Formasi <strong className="font-extrabold text-accent">CPNS 2026</strong></span>
@@ -63,7 +63,7 @@ function Header({ section }: { section: string }) {
         <span className={tooltipDismissed ? navTooltip : `${navTooltip} ${showNavTooltip}`} aria-hidden="true">{label}</span>
       </a>)}
     </nav>
-    <External className="inline-flex min-h-touch items-center justify-center gap-1.75 rounded-full border border-line bg-surface px-3.25 text-caption font-bold whitespace-nowrap hover:border-control-border hover:bg-tint [&>svg]:text-accent compact:px-2 compact:text-badge narrow:gap-1 narrow:px-1.5 narrow:[&>svg]:size-3.25" url="https://sscasn.bkn.go.id/">Portal SSCASN</External>
+    <External className="inline-flex min-h-touch shrink-0 items-center justify-center gap-1.75 rounded-full border border-line bg-surface px-3.25 text-caption font-bold whitespace-nowrap hover:border-control-border hover:bg-tint [&>svg]:text-accent compact:px-2 compact:text-badge narrow:gap-1 narrow:px-1.5 narrow:[&>svg]:size-3.25" url="https://sscasn.bkn.go.id/">Portal SSCASN</External>
   </header>
 }
 

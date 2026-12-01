@@ -19,7 +19,7 @@ import { TableSkeleton } from '../ui/TableSkeleton'
 import { StatusBadge } from '../ui/VerificationBadge'
 import { controlMotion, displayHeading, panelSurface } from '../ui/styles'
 
-const statDetail = 'inline-flex min-h-touch items-center text-label font-medium text-muted stacked:text-badge'
+const statDetail = 'inline-flex min-h-touch items-center text-label font-medium text-muted tablet:mt-2 tablet:min-h-0 tablet:pb-2'
 const formationsHeading = 'sync-formations'
 
 const phaseTitles: Record<string, string> = {
@@ -108,11 +108,11 @@ export function SyncPage({
       title="Sinkronisasi SSCASN"
       description="Lihat instansi dan formasi CPNS 2026 dari hasil sinkronisasi SSCASN."
     />
-    <Panel as="section" className="grid grid-cols-sync items-start gap-x-3.5 gap-y-2.75 p-panel-inset">
-      <span className={statusIcon}><Icon name="sync" /></span>
-      <div>
-        <h2 className={`${displayHeading} mb-2 text-panel-title`}>Sinkronisasi langsung SSCASN</h2>
-        <p className="max-w-page-copy text-muted">Periksa kecepatan server SSCASN BKN, perbarui daftar formasi dari API resmi, dan padankan dengan pengumuman resmi instansi.</p>
+    <Panel as="section" className="grid grid-cols-sync items-start gap-x-3.5 gap-y-2.75 p-panel-inset tablet:gap-x-3">
+      <span className={`${statusIcon} tablet:size-9 compact:size-8`}><Icon name="sync" className="compact:size-4.5" /></span>
+      <div className="min-w-0">
+        <h2 className={`${displayHeading} mb-2 text-panel-title tablet:mb-1.5 tablet:text-sync-title tablet:leading-tight`}>Sinkronisasi langsung SSCASN</h2>
+        <p className="max-w-page-copy text-muted tablet:text-[0.95rem]">Periksa kecepatan server SSCASN BKN, perbarui daftar formasi dari API resmi, dan padankan dengan pengumuman resmi instansi.</p>
       </div>
       <div className="col-start-2 flex flex-wrap gap-2 compact:col-span-full">
         <Button disabled={busy} aria-busy={busy} onClick={runLiveSync}>
@@ -221,20 +221,20 @@ export function SyncPage({
       {isLive && activeReport && sscasnStatusLabel && (
         <section className="mt-6" aria-labelledby="sscasn-summary">
           <div className={`mb-2.75 justify-between ${headingActions}`}>
-            <h2 id="sscasn-summary" className={`${displayHeading} text-panel-title`}>Ringkasan sinkronisasi</h2>
+            <h2 id="sscasn-summary" className={`${displayHeading} text-panel-title tablet:text-sync-title`}>Ringkasan sinkronisasi</h2>
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
               <StatusBadge tone={sscasnStatusLabel.tone} icon={sscasnStatusLabel.icon} label={sscasnStatusLabel.pill} />
               <span className={rowMeta}>Diperiksa {formatDateTime(activeReport.checkedAtIso)}</span>
             </div>
           </div>
           <dl className={statsGrid}>
-            <StatCard label="Instansi aktif di SSCASN" value={agencies.length} icon="building" featured>
+            <StatCard label="Instansi aktif di SSCASN" value={agencies.length} icon="building" featured compact>
               <span className={statDetail}>Ditemukan di katalog</span>
             </StatCard>
-            <StatCard label="Formasi hasil sinkronisasi" value={totalRows} icon="list">
+            <StatCard label="Formasi hasil sinkronisasi" value={totalRows} icon="list" compact>
               <span className={statDetail}>Entri di katalog</span>
             </StatCard>
-            <StatCard label="Baris dari SSCASN" value={activeReport.totalSscasnRows} icon="server">
+            <StatCard label="Baris dari SSCASN" value={activeReport.totalSscasnRows} icon="server" compact>
               <span className={statDetail}>Sebelum dipadankan</span>
             </StatCard>
           </dl>

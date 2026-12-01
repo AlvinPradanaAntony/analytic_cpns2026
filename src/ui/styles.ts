@@ -1,9 +1,9 @@
-export const contentWidth = 'relative mx-auto w-catalog-width max-w-content desktop:left-catalog-offset tablet:w-catalog-width-tablet compact:w-catalog-width-compact'
+export const contentWidth = 'relative mx-auto w-catalog-width max-w-content desktop:left-catalog-offset tablet:w-catalog-width-tablet'
 export const panelSurface = 'min-w-0 rounded-panel border border-line bg-surface'
 export const displayHeading = 'font-display font-bold leading-heading tracking-heading'
 export const controlMotion = 'motion-safe:duration-(--duration-control) motion-safe:ease-out'
 export const buttonState = 'enabled:cursor-pointer disabled:not-aria-busy:opacity-55'
-export const fieldInput = 'min-h-10.5 w-full min-w-0 flex-1 bg-transparent text-note text-ink caret-accent focus-visible:outline-none placeholder:text-muted'
+export const fieldInput = 'min-h-10.5 w-full min-w-0 flex-1 bg-transparent text-note text-ink caret-accent focus-visible:outline-none placeholder:text-muted tablet:text-base'
 export const toolbarColumns = 'grid grid-cols-directory-controls gap-3.25 stacked:grid-cols-1'
 export const motionDuration = { dropdown: .14, control: .16, entrance: .26, countUp: .65 } as const
 

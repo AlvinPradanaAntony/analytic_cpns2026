@@ -3,7 +3,7 @@ import { pathFor } from '../app/routes'
 import type { Route } from '../app/routes'
 import { formatDate, formatNumber, isFormationDetail, loadFormationDetail, unknown } from '../catalog'
 import type { Agency, Formation, FormationSummary } from '../catalog'
-import { DetailPanel, DetailRow, Documents, SelectionPanel } from '../catalog/DetailPanels'
+import { DetailPanel, DetailRow, Documents, RequirementsPanel, SelectionPanel } from '../catalog/DetailPanels'
 import { EmptyCatalog } from '../catalog/Status'
 import { detailGrid, detailNote, detailStack, rowMeta, sourceLink } from '../catalog/styles'
 import { ActionLink, Button } from '../ui/Button'
@@ -116,8 +116,8 @@ function FormationDetails({ row, agency, location }: { row: Formation; agency: A
               </ul>}
             </li>)}
           </ul> : <p className={detailNote}>{unknown}</p>}
-          {agency.educationNote && <p className={detailNote}>{agency.educationNote}</p>}
         </DetailPanel>
+        <RequirementsPanel agency={agency} title="Ringkasan persyaratan instansi" />
       </div>
       <div className={detailStack}><SelectionPanel selection={selection} url={agency.source} /><Documents agency={agency} /></div>
     </div>

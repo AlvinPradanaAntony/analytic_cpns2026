@@ -6,8 +6,8 @@ import { External } from '../ui/Links'
 import { formationStatsGrid } from '../catalog/styles'
 import { StatCard } from './StatCard'
 
-const statLink = 'inline-flex min-h-touch w-fit items-center gap-1.25 text-label font-label text-accent hover:underline hover:underline-offset-4 stacked:text-badge'
-const statDetail = 'inline-flex min-h-touch items-center text-label font-medium text-muted stacked:text-badge'
+const statLink = 'inline-flex min-h-touch max-w-full items-center gap-1.25 text-label font-label text-accent hover:underline hover:underline-offset-4 [&>svg]:shrink-0'
+const statDetail = 'inline-flex min-h-touch items-center text-label font-medium text-muted'
 
 export function CatalogStats({ data, sscasnRowCount }: { data: Catalog; sscasnRowCount: number | null }) {
   if (!data.national) return null

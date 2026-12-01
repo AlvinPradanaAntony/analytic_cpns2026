@@ -3,9 +3,9 @@ import { pathFor } from '../app/routes'
 import type { Route } from '../app/routes'
 import { fetchAgencySource, formatDate, formatDateTime, formatNumber } from '../catalog'
 import type { Agency, AgencyFetchResult, Catalog } from '../catalog'
-import { Documents, SelectionPanel } from '../catalog/DetailPanels'
+import { Documents, RequirementsPanel, SelectionPanel } from '../catalog/DetailPanels'
 import { EmptyCatalog, State } from '../catalog/Status'
-import { detailGrid, detailNote, headingActions } from '../catalog/styles'
+import { detailGrid, headingActions } from '../catalog/styles'
 import { FormationResults } from '../formations/FormationResults'
 import { StatCard } from '../formations/StatCard'
 import { Button } from '../ui/Button'
@@ -45,6 +45,12 @@ export function AgencyDetails({
     ? sscasnRowCount - rowsCount
     : 0
   const catalogVersion = data.coverage?.updatedAt || data.checkedAt || ''
+  const fetchResult = fetchState.phase === 'done' ? fetchState.result : null
+  const fetchSummary = fetchResult && [
+    /^Diekstrak\b/i.test(fetchResult.message ?? '') ? '' : fetchResult.message,
+    fetchResult.formationsCount ? `${formatNumber(fetchResult.formationsCount)} formasi diperbarui` : '',
+    fetchResult.checkedAtIso ? formatDateTime(fetchResult.checkedAtIso) : '',
+  ].filter(Boolean).join(' · ')
 
   async function runFetch() {
     if (fetchInFlight.current) return
@@ -85,17 +91,13 @@ export function AgencyDetails({
       </div>
     </PageHeading>
     <div aria-live="polite">
-      {fetchState.phase === 'loading' && <State title="Mengambil data resmi melalui Scrapling…"><p>Memeriksa kanal resmi {agency.short} dan mengekstrak lampiran jika tersedia.</p></State>}
-      {fetchState.phase === 'done' && (
+      {fetchState.phase === 'loading' && <State title="Memeriksa sumber resmi…"><p>Kanal resmi dan lampiran {agency.short} sedang diperiksa.</p></State>}
+      {fetchResult && (
         <State
-          tone={fetchState.result.status === 'published' ? 'success' : 'warning'}
-          title={fetchState.result.status === 'published' ? 'Sumber resmi sudah diperiksa' : 'Rincian instansi masih ditunggu'}
+          tone={fetchResult.status === 'published' ? 'success' : 'warning'}
+          title={fetchResult.status === 'published' ? 'Sumber resmi sudah diperiksa' : 'Rincian instansi masih ditunggu'}
         >
-          <p>
-            {fetchState.result.message}
-            {fetchState.result.formationsCount ? ` (${formatNumber(fetchState.result.formationsCount)} formasi diperbarui)` : ''}
-            {fetchState.result.checkedAtIso ? ` · ${formatDateTime(fetchState.result.checkedAtIso)}` : ''}
-          </p>
+          {fetchSummary && <p>{fetchSummary}</p>}
         </State>
       )}
       {fetchState.phase === 'error' && (
@@ -103,15 +105,8 @@ export function AgencyDetails({
           <p>{fetchState.message}</p>
         </State>
       )}
-      {fetchState.phase === 'idle' && agency.lastFetchNote && (
-        <p className={`mb-3.5 ${detailNote}`}>{agency.lastFetchNote}</p>
-      )}
     </div>
-    {agency.educationNote && (
-      <p className={`mb-3.5 ${detailNote}`}>
-        <strong className="text-ink">Persyaratan &amp; kualifikasi:</strong> {agency.educationNote}
-      </p>
-    )}
+    <RequirementsPanel agency={agency} />
     <section className="my-6" aria-labelledby="agency-formation-summary">
       <SectionHeading
         id="agency-formation-summary"
@@ -121,30 +116,21 @@ export function AgencyDetails({
           : undefined}
       />
       <dl className="grid grid-cols-2 gap-3 compact:gap-1.75">
-        <StatCard label="Baris dari SSCASN" value={sscasnRowCount} icon="server" featured>
+        <StatCard label="Baris dari SSCASN" value={sscasnRowCount} icon="server" featured compact>
           <span className="text-label text-muted stacked:text-badge">
             {sscasnRowCount === null ? 'Tersedia setelah sinkronisasi' : 'Data mentah API SSCASN'}
           </span>
         </StatCard>
-        <StatCard label="Entri dalam katalog" value={rowsCount} icon="list">
+        <StatCard label="Entri dalam katalog" value={rowsCount} icon="list" compact>
           <span className="text-label text-muted stacked:text-badge">
             {mergedRowCount > 0
-              ? `${formatNumber(mergedRowCount)} baris identik digabung`
-              : sscasnRowCount !== null && rowsCount > 0
-                ? 'Semua entri sudah unik'
-                : 'Baris yang ditampilkan di tabel'}
+              ? `${formatNumber(mergedRowCount)} baris serupa digabung`
+              : 'Ditampilkan di tabel formasi'}
           </span>
         </StatCard>
       </dl>
-      {sscasnRowCount !== null && (
-        <p className={detailNote}>
-          {mergedRowCount > 0
-            ? `Anti-redundansi katalog menggabungkan ${formatNumber(mergedRowCount)} baris API SSCASN dengan jabatan, lokasi, dan pendidikan yang sama menjadi ${formatNumber(rowsCount)} entri.`
-            : 'Pemeriksaan anti-redundansi memastikan tidak ada entri ganda pada jabatan, lokasi, dan pendidikan yang sama.'}
-        </p>
-      )}
     </section>
-    <div className={detailGrid}><Documents agency={agency} /><SelectionPanel selection={agency.selection} url={agency.source} /></div>
+    <div className={detailGrid}><Documents agency={agency} showSourceNote /><SelectionPanel selection={agency.selection} url={agency.source} /></div>
     <div className="mt-6">
       <FormationResults
         agencies={data.agencies}
