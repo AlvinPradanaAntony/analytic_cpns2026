@@ -1736,3 +1736,159 @@ def test_sscasn_probe_endpoint_and_rich_progress(monkeypatch):
     assert server._sscasn_progress["speedBps"] == 14336
     assert server._sscasn_progress["isSlow"] is True
     server._sscasn_progress = None
+
+
+def test_resolve_sscasn_spf_url_and_probe_uses_event_endpoint(monkeypatch):
+    import json
+    import httpx
+
+    mem = _InMemoryStore(initial_catalog=None)
+    _install_fake_db(monkeypatch, mem)
+
+    event_payload = {
+        "status": 200,
+        "error": False,
+        "message": "success",
+        "data": [
+            {"event_id": "evt-pppk", "nama_event": "Seleksi CASN Sekolah Rakyat 2026"},
+            {"event_id": "evt-nasional-999", "nama_event": "Seleksi CASN Nasional 2026"},
+        ],
+    }
+
+    async def fake_fetch_sscasn(url: str, cache_key: str, *, max_age_seconds: int = 120):
+        assert url == sscasn.SSCASN_EVENT_URL
+        assert cache_key == "sscasn_event"
+        return event_payload, "live", None
+
+    monkeypatch.setattr(sscasn, "_fetch_sscasn_json", fake_fetch_sscasn)
+    resolved = asyncio.run(sscasn.resolve_sscasn_spf_url())
+    assert resolved == f"{sscasn.SSCASN_SPF_BASE_URL}/evt-nasional-999"
+
+    # When event fetch fails and cached sscasn_spf exists, fall back to default SPF URL
+    async def failing_event_fetch(url: str, cache_key: str, *, max_age_seconds: int = 120):
+        raise SourceFetchError("Event endpoint down")
+
+    monkeypatch.setattr(sscasn, "_fetch_sscasn_json", failing_event_fetch)
+    with pytest.raises(SourceFetchError):
+        asyncio.run(sscasn.resolve_sscasn_spf_url())
+
+    mem.cache["sscasn_spf"] = ({"error": False, "data": [{"instansi": "BGN", "nama_jabatan": "Auditor", "jenis_pengadaan": "CPNS"}]}, {}, time.time() - 600)
+    assert asyncio.run(sscasn.resolve_sscasn_spf_url()) == sscasn.SSCASN_SPF_URL
+
+    # Non-empty event list without CPNS Nasional raises SourceFetchError
+    async def only_pppk_event(url: str, cache_key: str, *, max_age_seconds: int = 120):
+        return {"error": False, "data": [{"event_id": "evt-pppk", "nama_event": "Seleksi CASN Sekolah Rakyat 2026"}]}, "live", None
+
+    monkeypatch.setattr(sscasn, "_fetch_sscasn_json", only_pppk_event)
+    with pytest.raises(SourceFetchError, match="CPNS Nasional"):
+        asyncio.run(sscasn.resolve_sscasn_spf_url())
+
+    # probe_sscasn_connection resolves /portal/api/event before streaming /portal/api/spf/{event_id}
+    sscasn._MEM_CACHE.clear()
+    mem.cache.clear()
+    seen_urls: list[str] = []
+    spf_body = json.dumps({
+        "error": False,
+        "data": [{"instansi": "Badan Gizi Nasional", "nama_jabatan": "Auditor", "jenis_pengadaan": "CPNS"}],
+    }).encode("utf-8")
+
+    class _ProbeStreamResp:
+        status_code = 200
+        headers = {"content-length": str(len(spf_body))}
+        num_bytes_downloaded = len(spf_body)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self, chunk_size: int = 65536):
+            yield spf_body
+
+    class _ProbeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str):
+            seen_urls.append(url)
+            return type("EvResp", (), {"status_code": 200, "content": json.dumps(event_payload).encode("utf-8")})()
+
+        def stream(self, method: str, url: str):
+            seen_urls.append(url)
+            return _ProbeStreamResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _ProbeClient)
+    probe_out = asyncio.run(sscasn.probe_sscasn_connection())
+    assert probe_out["ok"] is True
+    assert probe_out["cachedFresh"] is True
+    assert seen_urls == [sscasn.SSCASN_EVENT_URL, f"{sscasn.SSCASN_SPF_BASE_URL}/evt-nasional-999"]
+    assert "sscasn_event" in sscasn._MEM_CACHE
+    assert "sscasn_spf" in sscasn._MEM_CACHE
+
+
+def test_sync_sscasn_fetches_resolved_event_spf_url(monkeypatch):
+    today = parsers.now_wib_date()
+    mem = _InMemoryStore(
+        initial_catalog={
+            "schemaVersion": 1,
+            "year": 2026,
+            "checkedAt": today,
+            "national": dict(store.DEFAULT_NATIONAL),
+            "agencies": [
+                {
+                    **AGENCIES_BY_ID["bgn"].__dict__,
+                    "quota": 5,
+                    "checkedAt": today,
+                    "year": 2026,
+                    "status": "published",
+                    "docs": [{"label": "Pengumuman", "url": "https://www.bgn.go.id/pengumuman.pdf", "format": "PDF", "category": "pengumuman"}],
+                    "selection": {"skd": "CAT BKN", "skb": "CAT BKN", "additional": None, "mode": "full_cat"},
+                    "sscasnVisible": True,
+                }
+            ],
+            "formasi": [],
+        }
+    )
+    _install_fake_db(monkeypatch, mem)
+
+    requested: list[tuple[str, str]] = []
+
+    async def fake_fetch_sscasn(url: str, cache_key: str, *, max_age_seconds: int = 120):
+        requested.append((cache_key, url))
+        if cache_key == "sscasn_event":
+            return {
+                "error": False,
+                "data": [{"event_id": "evt-live-2026", "nama_event": "Seleksi CASN Nasional 2026"}],
+            }, "live", None
+        if cache_key == "sscasn_spf":
+            return {
+                "error": False,
+                "data": [
+                    {
+                        "instansi": "Badan Gizi Nasional",
+                        "rekrutmen_id": "rek-bgn",
+                        "jenis_pengadaan": "CPNS",
+                        "nama_event": "Seleksi CASN Nasional 2026",
+                        "nama_jabatan": "Auditor",
+                        "lokasi_formasi": "Jakarta",
+                        "nama_pendidikan": "S-1 Akuntansi",
+                        "jenis_formasi": "UMUM",
+                        "jumlah": 3,
+                    }
+                ],
+            }, "live", None
+        return {"error": False, "data": []}, "live", None
+
+    monkeypatch.setattr(sscasn, "_fetch_sscasn_json", fake_fetch_sscasn)
+    out = asyncio.run(sscasn.sync_sscasn())
+    assert out["report"]["totalSscasnRows"] == 1
+    assert ("sscasn_event", sscasn.SSCASN_EVENT_URL) in requested
+    assert ("sscasn_spf", f"{sscasn.SSCASN_SPF_BASE_URL}/evt-live-2026") in requested
+    assert ("sscasn_tahapan", sscasn.SSCASN_TAHAPAN_URL) in requested

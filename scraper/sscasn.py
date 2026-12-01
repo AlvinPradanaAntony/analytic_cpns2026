@@ -48,7 +48,10 @@ from .store import (
     upsert_agency_result,
 )
 
-SSCASN_SPF_URL = "https://api-rekrutmen.bkn.go.id/portal/api/spf"
+SSCASN_EVENT_URL = "https://api-rekrutmen.bkn.go.id/portal/api/event"
+SSCASN_SPF_BASE_URL = "https://api-rekrutmen.bkn.go.id/portal/api/spf"
+SSCASN_DEFAULT_EVENT_ID = "01a1f6d0-b9de-7098-8ffc-ea929f5ad285"
+SSCASN_SPF_URL = f"{SSCASN_SPF_BASE_URL}/{SSCASN_DEFAULT_EVENT_ID}"
 SSCASN_TAHAPAN_URL = "https://api-rekrutmen.bkn.go.id/portal/api/tahapan"
 _HAS_BROTLI = bool(importlib.util.find_spec("brotli") or importlib.util.find_spec("brotlicffi"))
 _ACCEPT_ENCODING_BR = "br, gzip, deflate"
@@ -309,6 +312,139 @@ async def _http_get_sscasn(url: str, *, client: httpx.AsyncClient | None = None)
         ) from exc
 
 
+def _select_cpns_event_id(event_payload: dict[str, Any]) -> str | None:
+    """Pick the active CPNS Nasional event_id from /portal/api/event response."""
+    rows = event_payload.get("data") if isinstance(event_payload, dict) else None
+    if not isinstance(rows, list):
+        return None
+    fallback_id: str | None = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        eid = clean_ws(row.get("event_id"))
+        name = clean_ws(row.get("nama_event")).lower()
+        if not eid or not name:
+            continue
+        if "casn nasional" in name:
+            return eid
+        if (
+            fallback_id is None
+            and "cpns" in name
+            and not any(skip in name for skip in ("sekolah kedinasan", "sekdin", "pppk", "sekolah rakyat"))
+        ):
+            fallback_id = eid
+    return fallback_id
+
+
+def _build_spf_url(event_id: str | None) -> str:
+    return f"{SSCASN_SPF_BASE_URL}/{event_id}" if event_id else SSCASN_SPF_URL
+
+
+async def resolve_sscasn_spf_url(*, max_age_seconds: int = SSCASN_CACHE_MAX_AGE_SECONDS) -> str:
+    """Resolve the live /portal/api/spf/{event_id} URL via /portal/api/event."""
+    try:
+        event_payload, _, _ = await _fetch_sscasn_json(
+            SSCASN_EVENT_URL,
+            "sscasn_event",
+            max_age_seconds=max_age_seconds,
+        )
+    except SourceFetchError:
+        has_cached_spf = "sscasn_spf" in _MEM_CACHE
+        if not has_cached_spf:
+            _, spf_mtime = await asyncio.to_thread(load_cache_meta, "sscasn_spf")
+            has_cached_spf = spf_mtime is not None
+        if has_cached_spf:
+            return SSCASN_SPF_URL
+        raise
+
+    rows = event_payload.get("data") if isinstance(event_payload, dict) else None
+    event_id = _select_cpns_event_id(event_payload)
+    if event_id:
+        return _build_spf_url(event_id)
+    if isinstance(rows, list) and not rows:
+        return SSCASN_SPF_URL
+    raise SourceFetchError("Daftar event SSCASN tidak memuat event seleksi CPNS Nasional.")
+
+
+async def _probe_http_error_result(
+    status_code: int,
+    ttfb: float,
+    *,
+    read_body: Callable[[], Awaitable[bytes]],
+    cache_key: str = "sscasn_spf",
+) -> dict[str, Any] | None:
+    """Build a standardized probe error payload for HTTP >= 400 responses, or None when < 400."""
+    if status_code == 403:
+        return {
+            "ok": True,
+            "status": "unstable",
+            "cachedFresh": False,
+            "wafBlocked": True,
+            "ttfbMs": int(ttfb * 1000),
+            "message": "Server SSCASN BKN membatasi permintaan standar (HTTP 403). Sistem akan memakai jalur cadangan anti-bot yang mungkin lebih lama.",
+        }
+    if status_code == 429:
+        raw = await read_body()
+        retry_after = 60
+        try:
+            body = _parse_json_bytes(raw)
+            retry_after = int(body.get("retry_after") or 60)
+        except Exception:
+            pass
+        rate_meta = {"retry_until": time.time() + retry_after, "last_429_at": now_wib_iso()}
+        await asyncio.to_thread(save_cache_meta, cache_key, rate_meta)
+        return {
+            "ok": False,
+            "status": "rate_limited",
+            "cachedFresh": False,
+            "retryAfterSeconds": retry_after,
+            "message": f"Server SSCASN BKN membatasi permintaan (HTTP 429). Coba lagi dalam {retry_after} detik.",
+        }
+    if status_code >= 400:
+        return {
+            "ok": False,
+            "status": "unstable",
+            "cachedFresh": False,
+            "ttfbMs": int(ttfb * 1000),
+            "message": f"Server SSCASN BKN merespons dengan status error HTTP {status_code} (kemungkinan sedang overload).",
+        }
+    return None
+
+
+async def _resolve_probe_spf_url(client: httpx.AsyncClient) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve /portal/api/spf/{event_id} for probe_sscasn_connection using cache or a quick event lookup."""
+    mem_event = _MEM_CACHE.get("sscasn_event")
+    if mem_event is not None and is_cache_fresh(mem_event[2], SSCASN_CACHE_MAX_AGE_SECONDS):
+        event_id = _select_cpns_event_id(mem_event[0])
+        if event_id:
+            return _build_spf_url(event_id), None
+
+    ev_t0 = time.monotonic()
+    ev_resp = await client.get(SSCASN_EVENT_URL)
+    ev_ttfb = time.monotonic() - ev_t0
+    err_result = await _probe_http_error_result(
+        ev_resp.status_code,
+        ev_ttfb,
+        read_body=lambda: asyncio.sleep(0, result=ev_resp.content),
+        cache_key="sscasn_event",
+    )
+    if err_result is not None:
+        return None, err_result
+
+    try:
+        ev_parsed = _parse_json_bytes(ev_resp.content)
+        if isinstance(ev_parsed, dict) and ev_parsed.get("error") is False and isinstance(ev_parsed.get("data"), list):
+            event_id = _select_cpns_event_id(ev_parsed)
+            if event_id:
+                new_meta = {"retry_until": 0, "last_live_at": now_wib_iso()}
+                await asyncio.to_thread(save_cache_entry, "sscasn_event", ev_parsed, new_meta)
+                _MEM_CACHE["sscasn_event"] = (ev_parsed, new_meta, time.time())
+                return _build_spf_url(event_id), None
+    except Exception:
+        pass
+    return SSCASN_SPF_URL, None
+
+
 async def probe_sscasn_connection(*, max_age_seconds: int = SSCASN_CACHE_MAX_AGE_SECONDS) -> dict[str, Any]:
     """
     Quickly inspect SSCASN BKN API availability & transfer speed before starting full sync.
@@ -362,7 +498,6 @@ async def probe_sscasn_connection(*, max_age_seconds: int = SSCASN_CACHE_MAX_AGE
             "message": f"Server SSCASN BKN membatasi permintaan sementara (HTTP 429). Coba lagi dalam {wait_s} detik.",
         }
 
-    t0 = time.monotonic()
     try:
         async with httpx.AsyncClient(
             http2=False,
@@ -370,42 +505,25 @@ async def probe_sscasn_connection(*, max_age_seconds: int = SSCASN_CACHE_MAX_AGE
             timeout=_SSCASN_PROBE_TIMEOUT,
             follow_redirects=True,
         ) as client:
-            async with client.stream("GET", SSCASN_SPF_URL) as resp:
+            spf_url, ev_error = await _resolve_probe_spf_url(client)
+            if ev_error is not None:
+                return ev_error
+            assert spf_url is not None
+            t0 = time.monotonic()
+            async with client.stream("GET", spf_url) as resp:
                 ttfb = time.monotonic() - t0
-                if resp.status_code == 403:
-                    return {
-                        "ok": True,
-                        "status": "unstable",
-                        "cachedFresh": False,
-                        "wafBlocked": True,
-                        "ttfbMs": int(ttfb * 1000),
-                        "message": "Server SSCASN BKN membatasi permintaan standar (HTTP 403). Sistem akan memakai jalur cadangan anti-bot yang mungkin lebih lama.",
-                    }
-                if resp.status_code == 429:
+                async def _read_resp_body() -> bytes:
                     await resp.aread()
-                    retry_after = 60
-                    try:
-                        body = _parse_json_bytes(resp.content)
-                        retry_after = int(body.get("retry_after") or 60)
-                    except Exception:
-                        pass
-                    rate_meta = {"retry_until": time.time() + retry_after, "last_429_at": now_wib_iso()}
-                    await asyncio.to_thread(save_cache_meta, "sscasn_spf", rate_meta)
-                    return {
-                        "ok": False,
-                        "status": "rate_limited",
-                        "cachedFresh": False,
-                        "retryAfterSeconds": retry_after,
-                        "message": f"Server SSCASN BKN membatasi permintaan (HTTP 429). Coba lagi dalam {retry_after} detik.",
-                    }
-                if resp.status_code >= 400:
-                    return {
-                        "ok": False,
-                        "status": "unstable",
-                        "cachedFresh": False,
-                        "ttfbMs": int(ttfb * 1000),
-                        "message": f"Server SSCASN BKN merespons dengan status error HTTP {resp.status_code} (kemungkinan sedang overload).",
-                    }
+                    return resp.content
+
+                err_result = await _probe_http_error_result(
+                    resp.status_code,
+                    ttfb,
+                    read_body=_read_resp_body,
+                    cache_key="sscasn_spf",
+                )
+                if err_result is not None:
+                    return err_result
 
                 raw_cl = resp.headers.get("content-length")
                 total_wire_bytes = int(raw_cl) if raw_cl and raw_cl.isdigit() and int(raw_cl) > 0 else 0
@@ -552,6 +670,11 @@ async def _fetch_sscasn_json(
         if status_code == 200:
             parsed = _parse_json_bytes(raw_body)
             if isinstance(parsed, dict) and parsed.get("error") is False and isinstance(parsed.get("data"), list):
+                if cache_key == "sscasn_event" and not any(
+                    clean_ws(row.get("event_id")) and clean_ws(row.get("nama_event"))
+                    for row in parsed["data"]
+                ):
+                    raise SourceFetchError("Daftar event SSCASN tidak memuat event yang valid.")
                 to_cache = _compact_spf_payload(parsed) if cache_key == "sscasn_spf" else parsed
                 if cache_key == "sscasn_spf" and not any(
                     clean_ws(row.get("nama_jabatan")) and resolve_sscasn_agency(row.get("instansi", ""))
@@ -1030,8 +1153,9 @@ async def sync_sscasn(
         client_token = _SYNC_CLIENT.set(shared_client)
         progress_token = _PROGRESS_CB.set(_report_progress)
         try:
+            spf_url = await resolve_sscasn_spf_url(max_age_seconds=max_cache_age)
             spf_res, tah_res = await asyncio.gather(
-                _fetch_sscasn_json(SSCASN_SPF_URL, "sscasn_spf", max_age_seconds=max_cache_age),
+                _fetch_sscasn_json(spf_url, "sscasn_spf", max_age_seconds=max_cache_age),
                 _fetch_sscasn_json(SSCASN_TAHAPAN_URL, "sscasn_tahapan", max_age_seconds=300),
                 return_exceptions=True,
             )
