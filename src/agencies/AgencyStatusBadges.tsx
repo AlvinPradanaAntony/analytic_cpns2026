@@ -1,5 +1,5 @@
 import type { Agency } from '../catalog'
-import { StatusBadge } from '../ui/VerificationBadge'
+import { SelectionBadges, StatusBadge } from '../ui/VerificationBadge'
 import { hasOfficialAnnouncement } from './announcement'
 
 export function AgencyStatusBadges({ agency, className = '' }: { agency: Agency; className?: string }) {
@@ -10,5 +10,6 @@ export function AgencyStatusBadges({ agency, className = '' }: { agency: Agency;
     {agency.sscasnVisible === true
       ? <StatusBadge tone="success" icon="shieldCheck" label="Aktif di SSCASN" />
       : <StatusBadge icon="server" label={agency.sscasnVisible === false ? 'Belum tampil di SSCASN' : 'Status SSCASN belum terverifikasi'} />}
+    <SelectionBadges selection={agency.selection} />
   </span>
 }

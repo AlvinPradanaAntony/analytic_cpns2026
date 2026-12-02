@@ -4,7 +4,7 @@ export const displayHeading = 'font-display font-bold leading-heading tracking-h
 export const controlMotion = 'motion-safe:duration-(--duration-control) motion-safe:ease-out'
 export const buttonState = 'enabled:cursor-pointer disabled:not-aria-busy:opacity-55'
 export const fieldInput = 'min-h-10.5 w-full min-w-0 flex-1 bg-transparent text-note text-ink caret-accent focus-visible:outline-none placeholder:text-muted tablet:text-base'
-export const toolbarColumns = 'grid grid-cols-directory-controls gap-3.25 stacked:grid-cols-1'
+export const toolbarColumns = 'grid grid-cols-directory-controls gap-3.25 filters-stacked:grid-cols-2 stacked:grid-cols-1'
 export const motionDuration = { dropdown: .14, control: .16, entrance: .26, countUp: .65 } as const
 
 const actionTones = {

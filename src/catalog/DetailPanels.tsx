@@ -1,10 +1,10 @@
 import type { ReactNode } from 'react'
-import { additionalSelectionLabel, formatDate, unknown } from '../catalog'
+import { formatDate, unknown } from '../catalog'
 import type { Agency, DocumentCategory, SelectionStage } from '../catalog'
 import { Icon } from '../ui/Icon'
 import { External } from '../ui/Links'
 import { Panel } from '../ui/Panel'
-import { SelectionModeBadge, StatusBadge } from '../ui/VerificationBadge'
+import { SelectionBadges } from '../ui/VerificationBadge'
 import { displayHeading } from '../ui/styles'
 import { detailInset, detailNote, rowMeta, sourceLink } from './styles'
 
@@ -58,8 +58,7 @@ export function SelectionPanel({ selection, url }: { selection: Agency['selectio
   const schedule = selection?.schedule ?? []
   return <DetailPanel title="Tahapan seleksi">
     <div className="mb-2.5 flex flex-wrap gap-1.5">
-      <SelectionModeBadge selection={selection} />
-      {additional === true && <StatusBadge icon="plus" label={additionalSelectionLabel} />}
+      <SelectionBadges selection={selection} />
     </div>
     <dl>
       <DetailRow label="SKD">{selection?.skd ?? unknown}</DetailRow>

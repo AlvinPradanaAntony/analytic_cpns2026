@@ -5,7 +5,7 @@ import * as m from 'motion/react-m'
 import { detailLink, focusResults } from '../app/routes'
 import type { Route } from '../app/routes'
 import { useDebouncedValue } from '../app/useDebouncedValue'
-import { additionalSelectionLabel, formatNumber, loadFormationFacets, loadFormationsPage, selectionModeLabels } from '../catalog'
+import { formatNumber, loadFormationFacets, loadFormationsPage, selectionFilterOptions } from '../catalog'
 import type { Agency, FormationFacets, FormationPage } from '../catalog'
 import { resultsToolbar } from '../catalog/styles'
 import { Button } from '../ui/Button'
@@ -21,11 +21,7 @@ import { FormationTable } from './FormationTable'
 
 const PAGE_SIZE = 12
 const toOptions = (items: readonly string[]) => items.map((value) => ({ value, label: value }))
-const selectionOptions = [
-  { value: 'full_cat', label: selectionModeLabels.full_cat },
-  { value: 'cat_non_cat', label: selectionModeLabels.cat_non_cat },
-  { value: 'skb_tambahan', label: 'Dengan ' + additionalSelectionLabel },
-]
+const selectionOptions = selectionFilterOptions
 
 export function FormationResults({
   agencies,

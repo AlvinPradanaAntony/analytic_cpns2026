@@ -146,7 +146,7 @@
   --background-size-skeleton: 220% 100%;
   --mask-image-ticket: radial-gradient(circle at left var(--spacing-ticket-tear), transparent 9px, #000 10px), radial-gradient(circle at right var(--spacing-ticket-tear), transparent 9px, #000 10px);
   --grid-template-columns-hero: minmax(0, 1fr) minmax(270px, .72fr);
-  --grid-template-columns-directory-controls: minmax(0, 1fr) minmax(160px, 260px);
+  --grid-template-columns-directory-controls: minmax(0, 1fr) minmax(180px, 240px) minmax(190px, 260px);
   --grid-template-columns-agency-row: auto minmax(0, 1fr) auto;
   --grid-template-columns-sync: auto minmax(0, 1fr);
   --grid-template-columns-skeleton: 2fr 1.5fr 1fr .4fr;

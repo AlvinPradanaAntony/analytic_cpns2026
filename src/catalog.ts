@@ -16,6 +16,17 @@ export const selectionModeLabels = {
   pending: 'Rincian SKB Menunggu Dokumen',
 } satisfies Record<NonNullable<Selection['mode']>, string>
 export const additionalSelectionLabel = 'SKB Tambahan'
+export const selectionFilterOptions = [
+  { value: 'full_cat', label: selectionModeLabels.full_cat },
+  { value: 'cat_non_cat', label: selectionModeLabels.cat_non_cat },
+  { value: 'skb_tambahan', label: 'Dengan ' + additionalSelectionLabel },
+]
+export function selectionModeFor(selection: Selection | null | undefined): NonNullable<Selection['mode']> {
+  if (selection?.mode) return selection.mode
+  if (/\bnon[- ]cat\b/i.test(selection?.skb ?? '')) return 'cat_non_cat'
+  if (selection?.skb === 'CAT BKN') return 'full_cat'
+  return 'pending'
+}
 export type DocumentCategory = 'pengumuman' | 'formasi' | 'format_surat' | 'lainnya'
 export type Document = { label: string; url: string; format: string; page?: number; note?: string; category?: DocumentCategory }
 export type VerificationStatus = 'verified' | 'title_matched' | 'quota_diff' | 'sscasn_only' | 'official_only'

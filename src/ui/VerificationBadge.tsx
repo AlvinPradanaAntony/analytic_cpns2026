@@ -1,4 +1,4 @@
-import { selectionModeLabels } from '../catalog'
+import { additionalSelectionLabel, selectionModeFor, selectionModeLabels } from '../catalog'
 import type { FormationVerification, Selection } from '../catalog'
 import { Icon } from './Icon'
 import { Pill } from './Pill'
@@ -99,10 +99,7 @@ export function SelectionModeBadge({
   selection: Selection | null
   className?: string
 }) {
-  const mode = selection?.mode
-    ?? (/\bnon[- ]cat\b/i.test(selection?.skb ?? '')
-      ? 'cat_non_cat'
-      : selection?.skb === 'CAT BKN' ? 'full_cat' : 'pending')
+  const mode = selectionModeFor(selection)
 
   if (mode === 'full_cat') {
     return (
@@ -131,5 +128,22 @@ export function SelectionModeBadge({
       label={selectionModeLabels.pending}
       className={className}
     />
+  )
+}
+
+export function SelectionBadges({
+  selection,
+  className = '',
+}: {
+  selection: Selection | null
+  className?: string
+}) {
+  return (
+    <>
+      <SelectionModeBadge selection={selection} className={className} />
+      {selection?.additional === true && (
+        <StatusBadge icon="plus" label={additionalSelectionLabel} className={className} />
+      )}
+    </>
   )
 }
