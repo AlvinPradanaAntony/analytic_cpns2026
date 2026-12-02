@@ -4,7 +4,7 @@ Katalog independen untuk menelusuri formasi, pengumuman instansi, dan dokumen se
 
 ## Menjalankan proyek (Web + FastAPI Scrapling + Neon PostgreSQL)
 
-Gunakan Node.js 22.12+ atau 24 dan Python 3.12+ dengan dependensi di [requirements.txt](requirements.txt). Pastikan `DATABASE_URL` pada `.env` sudah diisi dengan connection string Neon PostgreSQL.
+Gunakan Node.js 22.12+ atau 24 dan Python 3.12+ dengan dependensi di [scraper/requirements.txt](scraper/requirements.txt). Pastikan `DATABASE_URL` pada `.env` sudah diisi dengan connection string Neon PostgreSQL.
 
 1. Jalankan migrasi & pembaruan data awal ke Neon PostgreSQL (mengambil data aktual instansi dan sinkronisasi SSCASN):
 
