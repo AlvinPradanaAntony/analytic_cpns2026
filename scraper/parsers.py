@@ -712,22 +712,26 @@ _NON_CAT_KEYWORDS = (
     (r"\blitpers\b|penelitian\s+personel", "litpers"),
     (r"penelusuran\s+mental\s+kepribadian|\bpmk\b", "PMK (Penelusuran Mental Kepribadian)"),
     (r"(?:tes|ujian|seleksi)\s+potensi(?:\s+(?:akademik|kognitif|kerja|kepemimpinan))?|potensi\s+akademik", "tes potensi"),
-    (r"(?:tes|ujian)\s+(?:kemampuan\s+)?bahasa\s+(?:asing|inggris)", "tes bahasa asing"),
+    (r"(?:(?:tes|ujian|seleksi)\s+)?(?:kemampuan|penguasaan)\s+bahasa\s+(?:asing|inggris)|(?:tes|ujian)\s+bahasa\s+(?:asing|inggris)", "tes bahasa asing"),
     (r"(?:tes|ujian|penulisan)\s+esai\b", "tes esai"),
     (r"\bsjt\b|situational\s+judgement", "SJT"),
+    (r"(?:skb\s+tambahan\s+|tes\s+|ujian\s+|penilaian\s+|uji\s+)?portofolio\b", "portofolio"),
 )
 
 _MONTH_NAMES_RE = r"(?:januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember)"
 _SCHEDULE_SKB_ROW_RE = re.compile(
-    rf"(?:pemetaan\s+(?:titik\s+)?lokasi|pemilihan\s+(?:titik\s+)?lokasi|penjadwalan|"
-    rf"pengumuman\s+(?:daftar\s+peserta[^.\n]{{0,45}}|jadwal|hasil)|pelaksanaan|integrasi\s+nilai[^.\n]{{0,25}})\s+"
-    rf"(?:seleksi\s+kompetensi\s+bidang\s*(?:\(skb\)\s*)?|skb\b)(?:[^.\n]{{0,65}}?)"
-    rf"\d{{1,2}}(?:\s+(?:s\.?d\.?|{_MONTH_NAMES_RE}))",
+    rf"(?:(?:pemetaan\s+(?:titik\s+)?lokasi|pemilihan\s+(?:titik\s+)?lokasi|penjadwalan|"
+    rf"pengumuman\s+(?:daftar\s+peserta[^.\n]{{0,45}}|jadwal|hasil)|pelaksanaan|integrasi\s+nilai[^.\n]{{0,25}})\s+)?"
+    rf"(?:seleksi\s+kompetensi\s+bidang\s*(?:\(skb\)\s*)?|skb\b)\s*"
+    rf"(?:cpns\s+)?(?:(?:dengan|non[- ]|tambahan)\s*cat\b|tambahan\b|non[- ]cat\b)"
+    rf"(?:[^.\n]{{0,65}}?)\d{{1,2}}(?:\s+(?:s\.?d\.?|[-–]|{_MONTH_NAMES_RE}))",
     re.I,
 )
 _SKB_SECTION_STOP_RE = re.compile(
     r"\b(?:ketentuan\s+kelulusan|norma\s+kelulusan|penetapan\s+kelulusan|jadwal\s+(?:pelaksanaan|seleksi)|"
-    r"masa\s+sanggah|lain-lain|penutup|lampiran\s+[a-z0-9])\b",
+    r"no\.?\s+kegiatan\s+(?:jadwal|tanggal)|masa\s+sanggah|lain-lain|penutup|lampiran\s+[a-z0-9]|"
+    r"persyaratan\s+(?:pelamar|umum|khusus)|tata\s+cara\s+pendaftaran|unggah\s+dokumen|"
+    r"(?:2\.|b\.|ii\.)\s*seleksi\s+kompetensi\s+dasar)\b",
     re.I,
 )
 _SKB_NON_CAT_RE = re.compile(r"\bnon[- ]cat\b")
@@ -736,14 +740,53 @@ _NO_SKB_ADDITIONAL_RE = re.compile(
     rf"(?:\b(?:tanpa|tidak (?:ada|terdapat|menyelenggarakan|mengadakan|dilaksanakan|dilakukan)) {_SKB_ADDITIONAL}"
     rf"|{_SKB_ADDITIONAL} (?:tidak (?:ada|dilaksanakan|dilakukan|diselenggarakan)|ditiadakan))"
 )
+_NO_NON_CAT_ITEM_RE = re.compile(
+    r"\b(?:tanpa|tidak\s+(?:ada|terdapat|menggunakan|melaksanakan|menyelenggarakan|dilaksanakan|dilakukan))\s+"
+    r"(?:tes\s+|ujian\s+|seleksi\s+)?(?:non[- ]cat|wawancara|psikotes|psikologi|praktik\s+kerja|kesamaptaan|"
+    r"pemeriksaan\s+kesehatan|tes\s+kesehatan|litpers|portofolio|bahasa\s+(?:asing|inggris))\b"
+)
+_SKB_WINDOW_TRIGGER_RE = re.compile(
+    r"\b(?:cat|non[- ]cat|skb\s+tambahan|seleksi\s+kompetensi\s+bidang\s+tambahan|bobot|terdiri|meliputi|"
+    r"menggunakan|dilaksanakan|selain\s+(?:dengan\s+)?cat|materi\s+skb)\b|computer\s+assisted\s+test"
+)
+
+
+def _looks_like_schedule_table_page(low: str) -> bool:
+    """Detect schedule-table pages (or continuations) that do not state SKB selection rules."""
+    if not low:
+        return False
+    has_sched_markers = (
+        ("no kegiatan jadwal" in low or "kegiatan tanggal pelaksanaan" in low or "jadwal pelaksanaan" in low or "jadwal seleksi" in low)
+        or ("masa sanggah" in low and ("pengisian drh" in low or "usul penetapan nip" in low))
+    )
+    if not has_sched_markers:
+        return False
+    date_ranges = len(re.findall(rf"\d{{1,2}}(?:\s+{_MONTH_NAMES_RE})?\s+s\.?d\.?\s+\d{{1,2}}", low))
+    if date_ranges < 3:
+        return False
+    has_skb_rules = any(
+        k in low
+        for k in (
+            "bobot",
+            "terdiri dari",
+            "terdiri atas",
+            "materi skb",
+            "durasi waktu",
+            "butir soal",
+            "sifat dan kriteria",
+            "menggugurkan",
+        )
+    )
+    return not has_skb_rules
 
 
 def _clean_selection_page_text(raw: str) -> str:
     """Normalize announcement page text and strip national BKN schedule rows and non-SKB health/bonus clauses."""
     low = clean_ws(raw).lower()
     low = _SCHEDULE_SKB_ROW_RE.sub(" ", low)
+    low = _NO_NON_CAT_ITEM_RE.sub(" ", low)
     low = re.sub(
-        r"dalam\s+hal\s+pelamar[^.;]{0,450}?penambahan\s+nilai[^.;]{0,160}?skb[^.;]*",
+        r"(?:dalam\s+hal\s+pelamar[^.;]{0,450}?)?penambahan\s+nilai(?:\s+sebesar)?[^.;]{0,160}?\bskb\b[^.;]*",
         " ",
         low,
     )
@@ -757,7 +800,7 @@ def _clean_selection_page_text(raw: str) -> str:
 
 def _extract_skb_windows(cleaned_pages: list[tuple[int, str]]) -> tuple[list[tuple[int, str]], list[str]]:
     """
-    Extract SKB-specific text windows (with short spill into the next non-table page)
+    Extract SKB-specific text windows (with short spill into the next non-table/non-schedule page)
     so non-CAT components are only detected within SKB rules, not requirements or job names.
     """
     windows: list[tuple[int, str]] = []
@@ -771,29 +814,14 @@ def _extract_skb_windows(cleaned_pages: list[tuple[int, str]]) -> tuple[list[tup
                 tail = tail[:stop_m.start()]
             window = text[start:m.end()] + tail
             if m.end() + 1400 > len(text) and not stop_m and pos + 1 < len(cleaned_pages):
-                next_text = cleaned_pages[pos + 1][1][:1400]
-                next_stop = _SKB_SECTION_STOP_RE.search(next_text)
-                if next_stop and next_stop.start() > 40:
-                    next_text = next_text[:next_stop.start()]
-                window = f"{window} {next_text}".strip()
-            if any(
-                k in window
-                for k in (
-                    "cat",
-                    "computer assisted test",
-                    "non-cat",
-                    "non cat",
-                    "skb tambahan",
-                    "seleksi kompetensi bidang tambahan",
-                    "bobot",
-                    "terdiri",
-                    "meliputi",
-                    "menggunakan",
-                    "dilaksanakan",
-                    "selain cat",
-                    "selain dengan cat",
-                )
-            ):
+                next_text = cleaned_pages[pos + 1][1]
+                if not _looks_like_schedule_table_page(next_text):
+                    next_text = next_text[:1400]
+                    next_stop = _SKB_SECTION_STOP_RE.search(next_text)
+                    if next_stop and next_stop.start() > 40:
+                        next_text = next_text[:next_stop.start()]
+                    window = f"{window} {next_text}".strip()
+            if _SKB_WINDOW_TRIGGER_RE.search(window):
                 windows.append((page_idx, window))
                 snippets.append(window)
     return windows, snippets
@@ -813,10 +841,12 @@ def detect_selection_from_pages(pages_text: list[str]) -> dict[str, Any]:
         cleaned = _clean_selection_page_text(raw)
         if not cleaned or _looks_like_formasi_table_page(cleaned):
             continue
-        cleaned_pages.append((idx, cleaned))
         if "seleksi kompetensi dasar" in cleaned or re.search(r"\bskd\b", cleaned):
             if "computer assisted test" in cleaned or re.search(r"\bcat\b", cleaned):
                 skd = "CAT BKN"
+        if _looks_like_schedule_table_page(cleaned):
+            continue
+        cleaned_pages.append((idx, cleaned))
 
     skb_windows, skb_snippets = _extract_skb_windows(cleaned_pages)
     for idx, window in skb_windows:

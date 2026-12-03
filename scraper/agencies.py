@@ -56,7 +56,7 @@ _AGENCY_SOURCE_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.
 _TAHAPAN_MEM_CACHE: tuple[dict[str, Any] | None, float] = (None, 0.0)
 _AIA_BUNDLE_CACHE: dict[str, str] = {}
 # Bump whenever PDF OCR or selection-stage extraction rules change so unchanged PDFs re-parse once.
-_PARSER_VERSION = 5
+_PARSER_VERSION = 7
 
 
 class SourceFetchError(RuntimeError):
@@ -966,10 +966,14 @@ async def _extract_kemenhut(spec: AgencySpec, checked_at: str) -> tuple[dict[str
     docs: list[dict[str, Any]] = [
         {"label": "Portal penerimaan CASN Kemenhut 2026", "url": spec.url, "format": "Portal"},
     ]
+    peng_pdf_url: str | None = None
     for m in re.finditer(r'"label"\s*:\s*"([^"]+)"\s*,\s*"url"\s*:\s*"([^"]+)"', peng_text):
         label, link = m.group(1), m.group(2)
         if link.startswith("https://"):
             docs.append({"label": label, "url": link, "format": "PDF (Drive)"})
+            low_lbl = label.lower()
+            if peng_pdf_url is None and "pengumuman" in low_lbl and "lampiran" not in low_lbl:
+                peng_pdf_url = link
 
     used_ids: set[str] = set()
     formations: list[dict[str, Any]] = []
@@ -1001,22 +1005,67 @@ async def _extract_kemenhut(spec: AgencySpec, checked_at: str) -> tuple[dict[str
         )
 
     total_quota = sum(f["total"] or 0 for f in formations) or None
-    selection = {
+    selection: dict[str, Any] = {
         "skd": "CAT BKN",
         "skb": "CAT dan non-CAT",
-        "additional": False,
+        "additional": True,
         "mode": "cat_non_cat",
         "note": "Timeline portal mencantumkan SKB dengan CAT dan SKB Non-CAT.",
     }
+    education_note: str | None = None
+    primary_source = peng_pdf_url or spec.source
+
+    if peng_pdf_url:
+        ctx = _AGENCY_SOURCE_CTX.get()
+        prev_enrich = ctx.get("prev_enrich") if ctx else None
+        pdf_bytes, _, not_mod = await _fetch_pdf_conditional(peng_pdf_url, timeout=60.0)
+        if (
+            not_mod
+            and ctx is not None
+            and prev_enrich
+            and ctx.get("prev_parser_version") == _PARSER_VERSION
+            and prev_enrich.get("pdf_urls") == [peng_pdf_url]
+            and prev_enrich.get("selection")
+        ):
+            selection = dict(prev_enrich["selection"])
+            education_note = prev_enrich.get("education_note")
+        else:
+            if pdf_bytes is None and not_mod:
+                pdf_bytes = await _download_pdf_bytes(peng_pdf_url, timeout=60.0)
+            if pdf_bytes:
+                peng_pages = await asyncio.to_thread(
+                    extract_pdf_pages_text,
+                    pdf_bytes,
+                    max_scan_pages=18,
+                    max_ocr_pages=18,
+                )
+                detected = detect_selection_from_pages(peng_pages)
+                if detected.get("mode") != "pending":
+                    selection = detected
+                    if selection.get("skd") is None:
+                        selection["skd"] = "CAT BKN"
+                education_note = extract_requirements_summary(peng_pages)
+        if ctx is not None:
+            ctx["enrich"] = {
+                "pdf_urls": [peng_pdf_url],
+                "docs": docs,
+                "selection": selection,
+                "education_note": education_note,
+                "primary_pdf_url": peng_pdf_url,
+                "total_pages": 18,
+                "has_formations": bool(formations),
+            }
+
     agency = _build_agency_payload(
         spec,
         status="published",
         quota=total_quota,
-        source=spec.source,
+        source=primary_source,
         checked_at=checked_at,
         docs=docs,
         selection=selection,
-        fetch_note=f"Diekstrak langsung dari JSON resmi Kemenhut via httpx ({len(formations)} jabatan).",
+        education_note=education_note,
+        fetch_note=f"Diekstrak dari JSON resmi & pengumuman Kemenhut ({len(formations)} jabatan).",
     )
     return agency, formations
 
@@ -1722,11 +1771,86 @@ def _rank_pdf_docs(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             score += 20
         if any(k in combo for k in ("lampiran i", "rincian", "formasi", "kebutuhan")):
             score += 15
-        if any(k in combo for k in ("pernyataan", "lamaran", "drh", "jadwal", "kepmenpan", "deskripsi tugas")):
+        if any(k in combo for k in ("pernyataan", "lamaran", "drh", "jadwal", "kepmenpan", "permenpan", "deskripsi tugas")):
             score -= 35
+        if any(k in combo for k in ("perubahan", "penyesuaian", "ralat", "kualdik")):
+            score -= 20
         scored.append((score, doc))
     scored.sort(key=lambda item: -item[0])
     return [doc for _, doc in scored]
+
+
+def _is_regulation_ref_doc(doc: dict[str, Any]) -> bool:
+    combo = f"{doc.get('label', '')} {doc.get('url', '')}".lower()
+    return any(k in combo for k in ("kepmenpan", "permenpan", "keputusan menteri pendayagunaan aparatur"))
+
+
+def _is_selection_rule_doc(doc: dict[str, Any]) -> bool:
+    """Exclude national decrees, schedules, templates, and job descriptions from selection-stage detection."""
+    combo = f"{doc.get('label', '')} {doc.get('url', '')}".lower()
+    if _is_regulation_ref_doc(doc) or "peraturan menteri" in combo or "s-instansi-jadwal" in combo:
+        return False
+    if any(k in combo for k in ("pernyataan", "lamaran", "drh", "deskripsi tugas", "jadwal seleksi", "jadwal pelaksanaan")):
+        return "pengumuman" in combo and "lampiran" not in combo
+    return True
+
+
+def _has_agency_selection_outline(pages: list[str]) -> bool:
+    """True when an agency announcement defines SKD and SKB stages and cites ministerial mechanism rules."""
+    joined = clean_ws(" ".join(pages[:25])).lower()
+    has_skd = "seleksi kompetensi dasar" in joined or bool(re.search(r"\bskd\b", joined))
+    has_skb = "seleksi kompetensi bidang" in joined or bool(re.search(r"\bskb\b", joined))
+    cites_reg = bool(
+        re.search(
+            r"keputusan\s+menteri\s+pendayagunaan\s+aparatur|kepmenpan|peraturan\s+menteri\s+pendayagunaan\s+aparatur",
+            joined,
+        )
+    )
+    return has_skd and has_skb and cites_reg
+
+
+def _detect_selection_from_pdf_docs(
+    pdf_docs_pages: list[tuple[dict[str, Any], list[str]]],
+    primary_pdf_url: str | None,
+    html_text: str = "",
+) -> dict[str, Any]:
+    """Detect selection stages per rule-bearing PDF instead of concatenating unrelated documents."""
+    rule_docs = [(doc, pages) for doc, pages in pdf_docs_pages if _is_selection_rule_doc(doc)]
+    reg_docs = [(doc, pages) for doc, pages in pdf_docs_pages if _is_regulation_ref_doc(doc)]
+    candidates = rule_docs or ([] if reg_docs else pdf_docs_pages)
+
+    best: dict[str, Any] = {"skd": "CAT BKN" if pdf_docs_pages else None, "skb": None, "additional": None, "mode": "pending"}
+    for doc, pages in candidates:
+        res = detect_selection_from_pages(pages[:30] if len(pages) > 40 else pages)
+        if res.get("skd") and best.get("skd") is None:
+            best["skd"] = res["skd"]
+        if res.get("mode") != "pending":
+            if doc.get("url") != primary_pdf_url:
+                res.pop("page", None)
+            if res.get("skd") is None:
+                res["skd"] = "CAT BKN"
+            return res
+
+    if html_text:
+        html_sel = detect_selection_from_pages([html_text])
+        if html_sel.get("mode") != "pending":
+            html_sel.pop("page", None)
+            if html_sel.get("skd") is None:
+                html_sel["skd"] = "CAT BKN"
+            return html_sel
+
+    if reg_docs and any(_has_agency_selection_outline(pages) for _, pages in rule_docs):
+        for _, pages in reg_docs:
+            reg_res = detect_selection_from_pages(pages[:30] if len(pages) > 40 else pages)
+            if reg_res.get("mode") == "full_cat":
+                reg_res.pop("page", None)
+                reg_res["skd"] = reg_res.get("skd") or "CAT BKN"
+                reg_res["note"] = (
+                    "Pengumuman resmi instansi dan dokumen regulasi acuan pada portal resmi "
+                    "mencantumkan SKD dan SKB berbasis CAT BKN tanpa ketentuan SKB non-CAT."
+                )
+                return reg_res
+    return best
 
 
 def _build_dynamic_formations(
@@ -1806,6 +1930,7 @@ async def _enrich_from_pdfs(
         )
 
     all_pages_text: list[str] = []
+    pdf_docs_pages: list[tuple[dict[str, Any], list[str]]] = []
     primary_pdf_url: str | None = None
     primary_pages: list[str] = []
     formations: list[dict[str, Any]] = []
@@ -1825,6 +1950,7 @@ async def _enrich_from_pdfs(
         if primary_pdf_url is None:
             primary_pdf_url = pdf_url
             primary_pages = pages_text
+        pdf_docs_pages.append((doc, pages_text))
         all_pages_text.extend(pages_text)
 
         if not formations:
@@ -1864,13 +1990,14 @@ async def _enrich_from_pdfs(
         docs = [{**d, "category": _infer_doc_category(d)} for d in docs]
 
     selection = (
-        detect_selection_from_pages(all_pages_text)
-        if all_pages_text
+        _detect_selection_from_pdf_docs(pdf_docs_pages, primary_pdf_url, html_text=html_text)
+        if pdf_docs_pages
         else {"skd": "CAT BKN", "skb": None, "additional": None, "mode": "pending"}
     )
     if selection.get("skd") is None and all_pages_text:
         selection["skd"] = "CAT BKN"
-    education_note = extract_requirements_summary(all_pages_text, html_text=html_text)
+    rule_pages = [p for doc, pages in pdf_docs_pages if _is_selection_rule_doc(doc) for p in pages] or all_pages_text
+    education_note = extract_requirements_summary(rule_pages, html_text=html_text)
     if ctx is not None and candidate_urls:
         ctx["enrich"] = {
             "pdf_urls": candidate_urls,
@@ -2064,6 +2191,30 @@ async def _extract_generic_portal(spec: AgencySpec, checked_at: str) -> tuple[di
             elif kind == "subpage" and full_url not in seen_pages:
                 seen_pages.add(full_url)
                 subpages_to_crawl.append((score, full_url, label))
+
+        # Discover same-host CPNS PDF URLs embedded in SPA/Livewire JSON attributes (e.g., Kemenkes .rpd)
+        raw_html = (getattr(resp, "body", b"") or b"").decode("utf-8", "replace")
+        if raw_html and (".pdf" in raw_html.lower()):
+            unescaped = raw_html.replace("&quot;", '"').replace("\\/", "/")
+            seen_basenames = {urlparse(u).path.rsplit("/", 1)[-1].lower() for u in seen_doc_urls}
+            for pdf_url in re.findall(r'https://[^\s"\'<>\\]+\.pdf(?:\?[^\s"\'<>\\]+)?', unescaped, re.I):
+                if pdf_url in seen_doc_urls:
+                    continue
+                if urlparse(pdf_url).netloc.lower() != base_host:
+                    continue
+                bname = urlparse(pdf_url).path.rsplit("/", 1)[-1].lower()
+                if bname in seen_basenames:
+                    continue
+                kind, _ = _classify_cpns_link(
+                    bname,
+                    pdf_url,
+                    page_has_2026=page_has_2026,
+                    base_host=base_host,
+                    in_cpns_context=in_cpns_context,
+                )
+                if kind == "doc":
+                    seen_basenames.add(bname)
+                    _add_doc("", pdf_url, "PDF")
 
     if primary_resp is not None:
         _scan_response(primary_resp, spec.url, in_cpns_context=False)

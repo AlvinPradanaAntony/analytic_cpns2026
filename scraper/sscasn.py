@@ -1080,23 +1080,37 @@ def persist_official_fetches(results: dict[str, dict[str, Any]]) -> dict[str, An
         catalog = load_catalog()
         official: dict[str, list[dict[str, Any]]] = {}
         previous_official = None
+        any_updated = False
         for aid, fetched in results.items():
             rows = fetched["formations"]
             if not rows:
-                # A fetch without parsed rows cannot replace a valid official table.
+                # A fetch without parsed rows cannot replace a valid official table,
+                # but should still refresh the agency metadata (selection, docs, notes).
                 if previous_official is None:
                     previous_official = load_all_official_formations()
-                if previous_official.get(aid) or any(
-                    row["agencyId"] == aid and row.get("origin", "official") == "official"
+                preserved_rows = previous_official.get(aid) or [
+                    row
                     for row in catalog["formasi"]
-                ):
+                    if row["agencyId"] == aid and row.get("origin", "official") == "official"
+                ]
+                if preserved_rows:
+                    _apply_official_fetch_to_catalog(catalog, aid, fetched["agency"], preserved_rows)
+                    source_cache = fetched.get("sourceCache")
+                    if source_cache:
+                        _save_agency_source(
+                            aid,
+                            {**fetched, "sourceCache": {**source_cache, "has_formations": True}},
+                        )
+                    any_updated = True
                     continue
             official[aid] = rows
             _apply_official_fetch_to_catalog(catalog, aid, fetched["agency"], rows)
             _save_agency_source(aid, fetched)
-        if not official:
+            any_updated = True
+        if not any_updated:
             return catalog
-        save_all_official_formations(official)
+        if official:
+            save_all_official_formations(official)
         return save_catalog(catalog)
 
 

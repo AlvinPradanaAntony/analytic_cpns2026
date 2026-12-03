@@ -2301,3 +2301,138 @@ def test_kemenag_extractor_rsc_http500_grid_parser_and_selection(monkeypatch):
     assert len(out["formations"]) == 1
     assert out["formations"][0]["total"] == 5
     assert out["formations"][0]["qualifications"] == [{"degree": "S-2", "majors": ["Matematika", "Statistika"]}]
+
+
+def test_detect_selection_bgn_schedule_continuation_portofolio_and_rule_doc_filtering(monkeypatch):
+    # BGN-style full CAT with a multi-page schedule table continuation mentioning Non-CAT
+    bgn_like = detect_selection_from_pages([
+        "IV. TAHAPAN SELEKSI\nB. SELEKSI KOMPETENSI DASAR (SKD)\nSKD dilaksanakan dengan sistem CAT BKN.",
+        "C. SELEKSI KOMPETENSI BIDANG (SKB)\n3. SKB dilaksanakan dengan sistem CAT BKN dengan durasi waktu 90 menit.\nV. JADWAL SELEKSI\nNO KEGIATAN JADWAL\n1 Pengumuman Seleksi 25 November s.d. 09 Desember 2026",
+        "NO KEGIATAN JADWAL\n17 Pengumuman Daftar Peserta SKB 24 s.d. 29 Maret 2027\n18 Pelaksanaan SKB CPNS 30 Maret s.d. 06 April 2027\n19 Pelaksanaan SKB CPNS Non-CAT 03 s.d. 12 April 2027\n22 Masa Sanggah 21 s.d. 23 April 2027\n26 Pengisian DRH NIP CPNS 03 s.d. 17 Mei 2027",
+    ])
+    assert bgn_like["mode"] == "full_cat"
+    assert bgn_like["skb"] == "CAT BKN"
+    assert bgn_like["additional"] is False
+    assert bgn_like["page"] == 2
+
+    # Negative non-CAT phrasing and "catatan:" substring must not trigger cat_non_cat
+    neg_like = detect_selection_from_pages([
+        "Catatan: SKD menggunakan CAT BKN. SKB dilaksanakan dengan CAT BKN tanpa wawancara dan tanpa tes kesehatan.",
+    ])
+    assert neg_like["mode"] == "full_cat"
+    assert neg_like["additional"] is False
+
+    # Kemenkes portofolio + Kemendikdasmen kemampuan bahasa Inggris
+    kemenkes_like = detect_selection_from_pages([
+        "SKD menggunakan CAT BKN.",
+        "SKB meliputi: (a) Substansi jabatan dengan CAT BKN; (b) SKB Tambahan Portofolio (25%); (c) SKB Tambahan Wawancara (10%) serta kemampuan bahasa Inggris.",
+    ])
+    assert kemenkes_like["mode"] == "cat_non_cat"
+    assert kemenkes_like["additional"] is True
+    assert "portofolio" in (kemenkes_like.get("note") or "")
+    assert "wawancara" in (kemenkes_like.get("note") or "")
+    assert "tes bahasa asing" in (kemenkes_like.get("note") or "")
+
+    # _enrich_from_pdfs: KepmenpanRB decree only resolves full_cat (without bogus page) when agency announcement
+    # defines SKD + SKB and cites ministerial regulation; otherwise KepmenpanRB alone stays pending
+    async def fake_cond(url: str, *, timeout: float = 60.0):
+        return b"%PDF-1.4 fake", {"sha256": url}, False
+
+    monkeypatch.setattr(agencies, "_fetch_pdf_conditional", fake_cond)
+    monkeypatch.setattr(agencies, "select_formation_table_pages", lambda pages, max_pages=28: ([], []))
+
+    # Case A: announcement cites Keputusan Menteri PANRB and has SKD + SKB outline without non-CAT -> full_cat without Kepmenpan page
+    pdf_map_a = [
+        [
+            "SKD menggunakan sistem CAT berdasarkan Keputusan Menteri Pendayagunaan Aparatur Negara Nomor 674 Tahun 2026.",
+            "3. Seleksi Kompetensi Bidang (SKB), dengan bobot 60%.",
+        ],
+        ["SKD CAT BKN. Seleksi Kompetensi Bidang (SKB) dilaksanakan dengan sistem CAT BKN."],
+    ]
+    call_idx = {"i": 0}
+
+    def fake_extract_pages_a(pdf_bytes: bytes):
+        pages = pdf_map_a[call_idx["i"]]
+        call_idx["i"] += 1
+        return pages
+
+    monkeypatch.setattr(agencies, "extract_pdf_pages_text", fake_extract_pages_a)
+    docs = [
+        {"label": "PENGUMUMAN CPNS KEMENTAN 2026", "url": "https://casn.pertanian.go.id/pengumuman-cpns-kementan-2026.pdf", "format": "PDF"},
+        {"label": "Keputusan Menteri PANRB Nomor 674 Tahun 2026", "url": "https://casn.pertanian.go.id/2026kepmenpanrb674.pdf", "format": "PDF"},
+    ]
+    _, selection_a, _, _, _, _ = asyncio.run(agencies._enrich_from_pdfs(AGENCIES_BY_ID["kementan"], docs, "2026-12-03"))
+    assert selection_a["mode"] == "full_cat"
+    assert selection_a["skb"] == "CAT BKN"
+    assert selection_a["additional"] is False
+    assert "page" not in selection_a
+
+    # Case B: only KepmenpanRB exists without an announcement defining SKD + SKB -> stays pending
+    monkeypatch.setattr(
+        agencies,
+        "extract_pdf_pages_text",
+        lambda b: ["SKD CAT BKN. Seleksi Kompetensi Bidang (SKB) dilaksanakan dengan sistem CAT BKN."],
+    )
+    _, selection_b, _, _, _, _ = asyncio.run(
+        agencies._enrich_from_pdfs(AGENCIES_BY_ID["kementan"], [docs[1]], "2026-12-03")
+    )
+    assert selection_b["mode"] == "pending"
+    assert selection_b["skb"] is None
+
+    # persist_official_fetches with empty rows preserves official formations while updating agency selection
+    mem = _InMemoryStore(
+        initial_catalog={
+            "schemaVersion": 1,
+            "year": 2026,
+            "checkedAt": "2026-11-30",
+            "national": dict(store.DEFAULT_NATIONAL),
+            "agencies": [
+                {
+                    **AGENCIES_BY_ID["bgn"].__dict__,
+                    "quota": 10,
+                    "checkedAt": "2026-11-30",
+                    "year": 2026,
+                    "status": "published",
+                    "docs": [],
+                    "selection": {"skd": "CAT BKN", "skb": "CAT dan non-CAT", "additional": True, "mode": "cat_non_cat"},
+                }
+            ],
+            "formasi": [
+                {
+                    "id": "bgn-1",
+                    "agencyId": "bgn",
+                    "title": "Analis Gizi",
+                    "location": "Pusat",
+                    "qualifications": [],
+                    "allocations": [{"type": "Umum", "quota": 10}],
+                    "total": 10,
+                    "source": "https://www.bgn.go.id/",
+                    "section": "Lampiran",
+                    "page": 1,
+                    "checkedAt": "2026-11-30",
+                    "origin": "official",
+                }
+            ],
+        }
+    )
+    _install_fake_db(monkeypatch, mem)
+    monkeypatch.setattr(store, "load_all_official_formations", lambda: {"bgn": [mem.catalog["formasi"][0]]})
+    monkeypatch.setattr(sscasn, "load_all_official_formations", lambda: {"bgn": [mem.catalog["formasi"][0]]})
+    updated_cat = sscasn.persist_official_fetches({
+        "bgn": {
+            "agency": {
+                **AGENCIES_BY_ID["bgn"].__dict__,
+                "quota": None,
+                "checkedAt": "2026-12-03",
+                "year": 2026,
+                "status": "published",
+                "docs": [],
+                "selection": {"skd": "CAT BKN", "skb": "CAT BKN", "additional": False, "mode": "full_cat"},
+            },
+            "formations": [],
+            "sourceCache": None,
+        }
+    })
+    updated_bgn = next(a for a in updated_cat["agencies"] if a["id"] == "bgn")
+    assert updated_bgn["selection"]["mode"] == "full_cat"
+    assert len(updated_cat["formasi"]) == 1
